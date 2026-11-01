@@ -22,20 +22,37 @@
    - **二元搭配學習 (Bigram Transitions)**：根據日常輸入習慣動態調整相鄰詞轉移成本，愈打愈聰明。
    - **零延遲與持久化**：學習資料於背景防抖寫入 `~/Library/Application Support/HaoZhuyin/user_lexicon.json`，絕不阻塞打字。
 
-3. **常用文章匯入自主學習 (Article Ingestion & Adaptive Learning)**
+3. **中英混打與中英數混打 (Mixed Chinese-English-Numeric Typing)**
+   - **無縫中英混打**：無需按 CapsLock 或頻繁切換輸入法，打注音時可直接鍵入英文單字（如 `I am a student`、`iPhone`、`Google`），自動智慧判斷並提供中英候選。
+   - **中英數無縫混打**：打字過程中自由鍵入數值、金額、時間與完整日期（如 `2026年5月18日`、`$100`、`10:30`），告別注音碼與數字鍵衝突。
+   - **嚴格二選一互斥保護**：選單列提供「中英混打」與「中英數混打」選項，兩者嚴格互斥且預設關閉，確保純注音用戶原汁原味的打字體驗。
+
+4. **智慧語境聯想詞 (Context-Aware Associative Phrase Prediction)**
+   - **每多一字即時浮動提示**：鍵入中文字詞後即刻呈現毛玻璃聯想浮動條，接續推薦高頻後續詞（如「人工智慧 $\rightarrow$ 技術/應用/模型」、「今天天氣 $\rightarrow$ 很好/不錯」、「視窗 $\rightarrow$ 程式/系統/介面」）。
+   - **多層次語境感知與防禦**：
+     - **Tier 0**：個人學習與文章匯入之長語境 Trigrams & Bigrams。
+     - **Tier 1~2**：內建精選多字語境與詞語搭配庫（Collocations）。
+     - **單字拆解防禦**：當已成詞（長度 $\ge 2$）時，**嚴格禁止**退化為最後單字拆解（如輸入「中華視窗」絕不產生「口/戶/簾」等碎字）。
+   - **無衝突鍵位設計**：徹底放棄以數字鍵選取聯想詞，按數字鍵立刻穿透正常注音組字（打「文章」絕不誤出「文康」）。
+   - **直觀選取方式**：
+     - `Shift + 方向鍵` 導覽，**放開 Shift 或放開方向鍵即採納**。
+     - `Space`、`Tab` 或 `Shift + Enter` 快速採納首選詞。
+     - 浮動視窗同步選字窗方向（橫向/直向），並提示 `⇧方向鍵 · ␣採納`。
+
+5. **常用文章匯入自主學習 (Article Ingestion & Adaptive Learning)**
    - **一鍵匯入個人語料**：支援拖放 `.txt` / `.md` 檔案或直接貼上常用文章、筆記與郵件，快速適應個人行文習慣與專業術語。
    - **無監督新詞探勘**：結合字元格最小成本 Viterbi 斷詞、點互資訊（PMI 凝固度）與左右邊界資訊熵，自動發掘 2～4 字專有名詞與自組詞。
    - **注音反查與破音字消歧**：內建全詞庫漢字轉注音反查索引，依複合詞結構智慧消歧多音字（如「老銀行」自動消歧為 `ㄏㄤˊ`）。
    - **前後文轉移強化與單字保護**：自動建立相鄰詞 Bigram 搭配與上下文選字偏好，且不干擾單字 MRU 即時選字佇列。
    - **雙軌模式與批次一鍵撤銷**：提供「預覽審核模式（可調整多音字讀音）」與「快速自動模式」；每次匯入皆記錄批次增量，可隨時一鍵精準撤銷復原，零詞庫污染風險。
 
-4. **鍵盤空間鄰近按鍵容錯 (Keyboard Spatial Error Tolerance)**
+6. **鍵盤空間鄰近按鍵容錯 (Keyboard Spatial Error Tolerance)**
    - 根據大千鍵盤的實體按鍵相鄰距離計算幾何懲罰分，智慧校正相鄰誤觸（如 `ㄍ` 與 `ㄐ`、`ㄖ` 與 `ㄈ`）。
    - 偏好設定中可自由開啟/關閉。
 
-5. **現代極簡選字 UI**
+7. **現代極簡選字 UI**
    - 支援 **水平橫向** 與 **垂直直向** 候選字視窗切換。
-   - 支援分頁翻頁、全候選字瀏覽，選單列顯示清晰之專屬「ㄅ」字圖示。
+   - 支援分頁翻頁、全候選字瀏覽，選單列顯示清晰之專屬「好」字圖示。
 
 ---
 
@@ -138,15 +155,17 @@ IME/
 ├── Sources/
 │   ├── HaoZhuyin/                  # macOS 輸入法主程式與選字視窗 UI
 │   │   ├── ArticleImportWindow.swift # 常用文章匯入、審核與撤銷 AppKit 視窗
+│   │   ├── AssociativeBarWindow.swift # 聯想詞毛玻璃浮動條視窗
 │   │   ├── CandidateWindow.swift     # 候選字視窗
 │   │   └── ZhuyinInputController.swift # IMK 輸入控制器與選單列掛載
 │   ├── ZhuyinCLI/                  # 開發與除錯 CLI 工具（支援 --ingest）
 │   └── ZhuyinEngine/               # 核心注音編解碼引擎、學習系統與二進位詞庫
-│       ├── Lexicon/                # 詞庫管理、二進位讀取器、UserLexicon 與注音反查
-│       ├── TextIngestion/          # 文章前處理、機敏過濾、PMI 新詞探勘與 G2P 標註流水線
+│       ├── Lexicon/                # 詞庫管理、二進位讀取器、UserLexicon 與英文單字識別
+│       ├── Prediction/             # 智慧語境聯想引擎 (AssociativePredictor) 與常用詞搭配庫 (CollocationTable)
+│       ├── TextIngestion/          # 文章前處理、機敏過濾、PMI 新詞探勘、G2P 標註與三元組學習
 │       └── Resources/              # 緊湊二進位詞庫 (lexicon.bin)
 ├── Tests/
-│   └── ZhuyinEngineTests/          # 完整單元測試與效能驗收測試套件 (80+ Tests)
+│   └── ZhuyinEngineTests/          # 完整單元測試與效能驗收測試套件 (120+ Tests)
 └── Tools/
     ├── DataPipeline/
     │   └── build_lexicon.py        # 詞庫下載與二進位編譯工具

@@ -146,6 +146,16 @@ public final class TermExtractor: @unchecked Sendable {
                     let bigramKey = "\(prev)|\(w)"
                     bigramCounts[bigramKey, default: 0] += 1
 
+                    // Multi-word contextual trigrams for long context associative prediction
+                    if i >= 2 {
+                        let prev2 = words[i - 2]
+                        let combined = prev2 + prev
+                        if combined.count >= 2 && combined.count <= 6 {
+                            let trigramKey = "\(combined)|\(w)"
+                            bigramCounts[trigramKey, default: 0] += 1
+                        }
+                    }
+
                     if w.count == 1 {
                         var map = contextualCharCounts[prev] ?? [:]
                         map[w, default: 0] += 1

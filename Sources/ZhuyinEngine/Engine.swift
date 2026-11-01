@@ -42,8 +42,14 @@ public final class ZhuyinEngine: @unchecked Sendable {
     public let userLexicon: UserLexicon
     /// Reverse lookup index mapping Chinese characters and words to Zhuyin syllables.
     public lazy var reverseLookup: ReverseZhuyinLookup = ReverseZhuyinLookup(lexicon: lexicon)
+    /// Predictive phrase engine for Chinese associative phrases (聯想詞).
+    public lazy var associativePredictor: AssociativePredictor = AssociativePredictor(lexicon: lexicon)
     /// Whether keyboard spatial model error tolerance is active during Viterbi decoding. Defaults to false.
     public var isSpatialToleranceEnabled: Bool = false
+    /// Whether mixed Chinese-English typing (中英混打) is active during decoding and candidate generation. Defaults to false.
+    public var isMixedModeEnabled: Bool = false
+    /// Whether mixed Chinese-English-Numeric typing (中英數混打) is active. Defaults to false.
+    public var isNumericModeEnabled: Bool = false
 
     /// History of chosen syllables from previous sentence decoding, keyed by runId,
     /// used to stabilize historical slots in long sentences and prevent distant flip-flops.
@@ -296,7 +302,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
 
                 // 2a. Decode continuous syllable run with full Viterbi optimal path
                 let runDecoded = decode(syllables: runSyllables, runId: startIdx, topK: 1, updateHistory: false)
-                var runChars = Array(runDecoded.bestText).map(String.init)
+                var runChars = runDecoded.candidates.first?.slotTexts ?? Array(runDecoded.bestText).map(String.init)
                 if runChars.count != runLen {
                     runChars = runSyllables.map { s in
                         let singleBest = decode(syllables: [s], topK: 1, updateHistory: false).bestText
@@ -424,7 +430,11 @@ public final class ZhuyinEngine: @unchecked Sendable {
                         subSlots.append(KeyboardSpatialModel.shared.generateCandidates(for: sub[j]))
                     }
                 }
-                let subLattice = latticeBuilder.buildLattice(for: subEffective, candidateSlots: subSlots)
+                let subLattice = latticeBuilder.buildLattice(
+                    for: subEffective,
+                    candidateSlots: subSlots,
+                    isMixedModeEnabled: isMixedModeEnabled
+                )
                 let subDecoded = decoder.decode(lattice: subLattice, topK: 1)
                 if let best = subDecoded.first, !best.syllables.isEmpty {
                     currentStabilized = best.syllables
@@ -459,7 +469,8 @@ public final class ZhuyinEngine: @unchecked Sendable {
         candidateSlots: [[SpatialSyllableCandidate]]? = nil,
         runId: Int = 0,
         topK: Int = 3,
-        updateHistory: Bool = true
+        updateHistory: Bool = true,
+        precededByEnglish: Bool = false
     ) -> DecodingResult {
         let startTime = DispatchTime.now()
 
@@ -486,17 +497,33 @@ public final class ZhuyinEngine: @unchecked Sendable {
             slots = nil
         }
 
-        let lattice = latticeBuilder.buildLattice(for: effectiveSyllables, candidateSlots: slots)
+        let lattice = latticeBuilder.buildLattice(
+            for: effectiveSyllables,
+            candidateSlots: slots,
+            isMixedModeEnabled: isMixedModeEnabled,
+            initialPrecededByEnglish: precededByEnglish
+        )
         var candidates = decoder.decode(lattice: lattice, topK: topK)
 
-        // For a single syllable, prioritize recently chosen homophone
-        if syllables.count == 1, let single = syllables.first,
+        // For a single syllable, prioritize recently chosen homophone (unless auto-committed as English in mixed mode)
+        let isSingleAutoEnglish: Bool = {
+            guard isMixedModeEnabled, syllables.count == 1, let single = syllables.first else { return false }
+            let hasExact = !(trie.root.children[single]?.entries.isEmpty ?? true)
+            return EnglishWordRecognizer.shared.shouldAutoCommitAsEnglish(
+                syllable: single,
+                hasExactChineseMatch: hasExact,
+                precededByEnglish: precededByEnglish
+            ) != nil
+        }()
+
+        if !isSingleAutoEnglish,
+           syllables.count == 1, let single = syllables.first,
            let topWord = userLexicon.recentHomophones(for: single.raw).first {
             if let idx = candidates.firstIndex(where: { $0.text == topWord }) {
                 let topCand = candidates.remove(at: idx)
                 candidates.insert(topCand, at: 0)
             } else {
-                let topCand = CandidatePath(text: topWord, words: [topWord], totalCost: 0.1)
+                let topCand = CandidatePath(text: topWord, words: [topWord], totalCost: 0.1, syllables: [single], slotTexts: [topWord])
                 candidates.insert(topCand, at: 0)
             }
         }
@@ -526,6 +553,26 @@ public final class ZhuyinEngine: @unchecked Sendable {
 
         var entries: [CandidateEntry] = []
         var seenTexts = Set<String>()
+
+        let targetSyllable = subSyllables[0]
+        let hasExactTargetSingle = !(trie.root.children[targetSyllable]?.entries.isEmpty ?? true)
+        let autoEnglishPrimary: String? = isMixedModeEnabled
+            ? EnglishWordRecognizer.shared.shouldAutoCommitAsEnglish(syllable: targetSyllable, hasExactChineseMatch: hasExactTargetSingle)
+            : nil
+        let englishVariants: [String] = isMixedModeEnabled
+            ? EnglishWordRecognizer.shared.englishCandidates(for: targetSyllable.rawKeys)
+            : []
+
+        // 0. If mixed mode auto-recognized this token as English, place English variants first so user can switch case or pick Chinese below
+        if autoEnglishPrimary != nil && !englishVariants.isEmpty {
+            for variant in englishVariants {
+                if !seenTexts.contains(variant) {
+                    seenTexts.insert(variant)
+                    entries.append(CandidateEntry(text: variant, spanLength: 1, startOffset: 0))
+                    if entries.count >= maxCount { return entries }
+                }
+            }
+        }
 
         // 1. Multi-syllable phrase candidates starting from startIndex (length 2..4)
         let maxPhraseLen = min(subSyllables.count, 4)
@@ -614,7 +661,6 @@ public final class ZhuyinEngine: @unchecked Sendable {
         }
 
         // 3. Single-syllable homophones for target syllable
-        let targetSyllable = subSyllables[0]
 
         // 2a. Context-matched homophones
         if let prev = prevWord, !prev.isEmpty {
@@ -644,6 +690,29 @@ public final class ZhuyinEngine: @unchecked Sendable {
             if !seenTexts.contains(cand.text) && !cand.text.isEmpty {
                 seenTexts.insert(cand.text)
                 entries.append(CandidateEntry(text: cand.text, spanLength: 1))
+                if entries.count >= maxCount { return entries }
+            }
+        }
+
+        // 2c-ii. In mixed mode, if token defaulted to Chinese (e.g. "ai" -> 摸, "up" -> 音, "go" -> 誰)
+        // but rawKeys is also a valid English word/acronym, surface English candidates right after top Chinese candidates!
+        if autoEnglishPrimary == nil && !englishVariants.isEmpty {
+            for variant in englishVariants {
+                if !seenTexts.contains(variant) {
+                    seenTexts.insert(variant)
+                    entries.append(CandidateEntry(text: variant, spanLength: 1, startOffset: 0))
+                    if entries.count >= maxCount { return entries }
+                }
+            }
+        }
+
+        // 2c-iii. In mixed numeric mode, if token defaulted to Chinese (e.g. "18" -> 八, "183" -> 把, "50" -> 沾)
+        // surface the halfwidth number candidate right after top Chinese candidates!
+        if isNumericModeEnabled && !targetSyllable.rawKeys.isEmpty {
+            let isAllDigits = targetSyllable.rawKeys.allSatisfy { $0.isNumber }
+            if isAllDigits && !seenTexts.contains(targetSyllable.rawKeys) {
+                seenTexts.insert(targetSyllable.rawKeys)
+                entries.append(CandidateEntry(text: targetSyllable.rawKeys, spanLength: 1, startOffset: 0))
                 if entries.count >= maxCount { return entries }
             }
         }
@@ -692,5 +761,10 @@ public final class ZhuyinEngine: @unchecked Sendable {
     /// Retrieves candidate phrases or single-character homophones for the given syllables.
     public func candidates(for syllables: [Syllable], maxCount: Int = 100) -> [String] {
         return candidatesWithSpan(for: syllables, startIndex: 0, prevWord: nil, maxCount: maxCount).map { $0.text }
+    }
+
+    /// Predicts associative phrases (聯想詞) following a committed word.
+    public func associativePhrases(after word: String, maxCount: Int = 9) -> [String] {
+        return associativePredictor.predict(after: word, userLexicon: userLexicon, maxCount: maxCount)
     }
 }

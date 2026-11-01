@@ -63,10 +63,12 @@ public final class LatticeBuilder: Sendable {
         self.lexicon = lexicon
     }
 
-    /// Constructs the Lattice DAG for the given syllables, optionally incorporating spatial candidate slots.
+    /// Constructs the Lattice DAG for the given syllables, optionally incorporating spatial candidate slots and mixed Chinese-English recognition.
     public func buildLattice(
         for syllables: [Syllable],
-        candidateSlots: [[SpatialSyllableCandidate]]? = nil
+        candidateSlots: [[SpatialSyllableCandidate]]? = nil,
+        isMixedModeEnabled: Bool = false,
+        initialPrecededByEnglish: Bool = false
     ) -> Lattice {
         let n = syllables.count
         var nextId = 0
@@ -94,15 +96,52 @@ public final class LatticeBuilder: Sendable {
         }
 
         // Find candidate words starting at each position
+        var prevPositionIsEnglish = initialPrecededByEnglish
         for i in 0..<n {
             var bestNodesForWord = [String: (end: Int, cost: Double, syllables: [Syllable])]()
 
             // 1. Fast-path: Common prefix search on primary syllables starting at i
             let primaryMatches = trie.commonPrefixSearch(in: syllables, from: i)
+            let hasExactSingleMatch = primaryMatches.contains { $0.length == 1 }
             for match in primaryMatches {
+                // In mixed mode, if any constituent syllable of a multi-syllable Chinese match was actually an
+                // explicit English word (e.g. contains uppercase or slot overwrite English word), do not span across it.
+                if isMixedModeEnabled && match.length > 1 {
+                    var crossesEnglishToken = false
+                    for k in i..<(i + match.length) {
+                        let subHasExact = (k == i) ? hasExactSingleMatch : !(trie.root.children[syllables[k]]?.entries.isEmpty ?? true)
+                        if EnglishWordRecognizer.shared.shouldAutoCommitAsEnglish(
+                            syllable: syllables[k],
+                            hasExactChineseMatch: subHasExact,
+                            precededByEnglish: (k == i) ? prevPositionIsEnglish : false
+                        ) != nil {
+                            crossesEnglishToken = true
+                            break
+                        }
+                    }
+                    if crossesEnglishToken {
+                        continue
+                    }
+                }
                 let cost = match.entry.unigramCost
                 bestNodesForWord[match.entry.word] = (i + match.length, cost, match.entry.syllables)
             }
+
+            // 1b. Mixed Chinese-English recognition at position i
+            var currentPositionIsEnglish = false
+            if isMixedModeEnabled {
+                let targetSyl = syllables[i]
+                if let englishWord = EnglishWordRecognizer.shared.shouldAutoCommitAsEnglish(
+                    syllable: targetSyl,
+                    hasExactChineseMatch: hasExactSingleMatch,
+                    precededByEnglish: prevPositionIsEnglish
+                ) {
+                    // Low unigram cost (0.4) ensures recognized English word wins over accidental single-char Zhuyin overwrite
+                    bestNodesForWord[englishWord] = (i + 1, 0.4, [targetSyl])
+                    currentPositionIsEnglish = true
+                }
+            }
+            prevPositionIsEnglish = currentPositionIsEnglish
 
             // 2. Spatial error-tolerance branches (single typo in length 1 or length 2 words)
             // 2a. Length 1 with typo at position i

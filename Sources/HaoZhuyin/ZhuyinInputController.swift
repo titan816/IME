@@ -11,6 +11,9 @@ public final class ZhuyinInputController: IMKInputController {
     }
 
     private let candidateWindow = CandidateWindow()
+    private let associativeBarWindow = AssociativeBarWindow()
+    private var isNavigatingAssociativeWithShift: Bool = false
+    private var lastCommittedWordForAssociation: String? = nil
     private var isSelectingCandidate = false
     private var currentCandidates: [String] = []
     private var deletableCandidateSet: Set<String> = []
@@ -39,8 +42,15 @@ public final class ZhuyinInputController: IMKInputController {
     /// Cached decoded characters (1-to-1 with `cachedDecodedItems`).
     private var cachedDecodedChars: [String] = []
 
+    /// Indicates whether a visual trailing space is pending immediately after completing an English word with Space.
+    private var hasPendingEnglishSpace: Bool = false
+
     /// Reference to the active text input client for mouse/async candidate selection.
     private var currentClient: Any? = nil
+
+    /// Last known caret screen rectangle, tracked during marked text composition and right before text insertion.
+    /// Essential for placing the associative floating bar directly at the caret in Electron/Chromium/VSCode apps.
+    private var lastKnownCaretRect: NSRect = .zero
 
     public override init!(server: IMKServer!, delegate: Any!, client: Any!) {
         super.init(server: server, delegate: delegate, client: client)
@@ -49,8 +59,19 @@ public final class ZhuyinInputController: IMKInputController {
         // Synchronize initial preferences
         let prefs = HaoZhuyinPreferences.shared
         candidateWindow.orientation = prefs.candidateOrientation
+        associativeBarWindow.orientation = prefs.candidateOrientation
         composer.isSpatialModelEnabled = prefs.isSpatialToleranceEnabled
         engine.isSpatialToleranceEnabled = prefs.isSpatialToleranceEnabled
+        let mixedOrNumeric = prefs.isMixedModeEnabled || prefs.isMixedNumericModeEnabled
+        composer.isMixedModeEnabled = mixedOrNumeric
+        engine.isMixedModeEnabled = mixedOrNumeric
+        composer.isNumericModeEnabled = prefs.isMixedNumericModeEnabled
+        engine.isNumericModeEnabled = prefs.isMixedNumericModeEnabled
+
+        composer.syllableValidator = { [weak self] syl in
+            guard let self = self else { return false }
+            return self.engine.trie.root.children[syl] != nil
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -68,6 +89,11 @@ public final class ZhuyinInputController: IMKInputController {
             guard let self = self else { return }
             self.deleteLearnedCandidate(candidate, client: self.currentClient)
         }
+
+        associativeBarWindow.onCandidateSelected = { [weak self] candidate in
+            guard let self = self, let client = self.currentClient else { return }
+            self.commitAssociativeCandidate(candidate, client: client)
+        }
     }
 
     deinit {
@@ -77,8 +103,14 @@ public final class ZhuyinInputController: IMKInputController {
     @objc private func handlePreferencesChanged(_ notification: Notification) {
         let prefs = HaoZhuyinPreferences.shared
         candidateWindow.orientation = prefs.candidateOrientation
+        associativeBarWindow.orientation = prefs.candidateOrientation
         composer.isSpatialModelEnabled = prefs.isSpatialToleranceEnabled
         engine.isSpatialToleranceEnabled = prefs.isSpatialToleranceEnabled
+        let mixedOrNumeric = prefs.isMixedModeEnabled || prefs.isMixedNumericModeEnabled
+        composer.isMixedModeEnabled = mixedOrNumeric
+        engine.isMixedModeEnabled = mixedOrNumeric
+        composer.isNumericModeEnabled = prefs.isMixedNumericModeEnabled
+        engine.isNumericModeEnabled = prefs.isMixedNumericModeEnabled
         invalidateDecodedCache()
     }
 
@@ -107,12 +139,16 @@ public final class ZhuyinInputController: IMKInputController {
 
     private func resetState() {
         candidateWindow.hide()
+        associativeBarWindow.hide()
+        isNavigatingAssociativeWithShift = false
+        lastCommittedWordForAssociation = nil
         isSelectingCandidate = false
         currentCandidates.removeAll()
         deletableCandidateSet.removeAll()
         candidateSpanMap.removeAll()
         userOverrides.removeAll()
         targetOverrideIndex = nil
+        hasPendingEnglishSpace = false
         invalidateDecodedCache()
         currentClient = nil
         cursorIndex = 0
@@ -124,7 +160,14 @@ public final class ZhuyinInputController: IMKInputController {
 
     @objc(handleEvent:client:)
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event = event, event.type == .keyDown else {
+        guard let event = event else { return false }
+        if event.type == .flagsChanged {
+            return handleFlagsChanged(event, client: sender)
+        }
+        if event.type == .keyUp {
+            return handleKeyUp(event, client: sender)
+        }
+        guard event.type == .keyDown else {
             return false
         }
 
@@ -135,6 +178,36 @@ public final class ZhuyinInputController: IMKInputController {
             flags: flags,
             client: sender
         )
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent, client sender: Any!) -> Bool {
+        if associativeBarWindow.isVisible && isNavigatingAssociativeWithShift {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if !flags.contains(.shift) {
+                // Shift key released after navigation! Commit currently selected associative candidate!
+                isNavigatingAssociativeWithShift = false
+                if let candidate = associativeBarWindow.currentCandidate() {
+                    commitAssociativeCandidate(candidate, client: sender)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func handleKeyUp(_ event: NSEvent, client sender: Any!) -> Bool {
+        if associativeBarWindow.isVisible && isNavigatingAssociativeWithShift {
+            let code = Int(event.keyCode)
+            // 0x7B: Left, 0x7C: Right, 0x7D: Down, 0x7E: Up
+            if code == 0x7B || code == 0x7C || code == 0x7D || code == 0x7E {
+                isNavigatingAssociativeWithShift = false
+                if let candidate = associativeBarWindow.currentCandidate() {
+                    commitAssociativeCandidate(candidate, client: sender)
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     @objc(inputText:key:modifiers:client:)
@@ -215,6 +288,10 @@ public final class ZhuyinInputController: IMKInputController {
                 candidateWindow.hide()
                 isSelectingCandidate = false
                 targetOverrideIndex = nil
+            }
+            if associativeBarWindow.isVisible {
+                associativeBarWindow.hide()
+                isNavigatingAssociativeWithShift = false
             }
             return false
         }
@@ -375,9 +452,131 @@ public final class ZhuyinInputController: IMKInputController {
 
         // MARK: Actions when Candidate Window is NOT OPEN
 
+        // MARK: Actions when Associative Bar Window is OPEN
+        if associativeBarWindow.isVisible {
+            // 1. Shift + Arrow Keys: Navigate candidates with Shift held (releasing Shift or Arrow commits)
+            if isShift && (effectiveKeyCode == 0x7B || effectiveKeyCode == 0x7C || effectiveKeyCode == 0x7D || effectiveKeyCode == 0x7E) {
+                isNavigatingAssociativeWithShift = true
+                if effectiveKeyCode == 0x7C || effectiveKeyCode == 0x7D { // Right or Down
+                    associativeBarWindow.selectNext()
+                } else { // Left or Up
+                    associativeBarWindow.selectPrevious()
+                }
+                return true
+            }
+
+            // 2. Space (0x31) or Tab (0x30) or Shift+Enter (0x24): Commit highlighted candidate (default 1st)
+            let isShiftEnter = isShift && effectiveKeyCode == 0x24
+            if effectiveKeyCode == 0x31 || effectiveKeyCode == 0x30 || isShiftEnter {
+                if let candidate = associativeBarWindow.currentCandidate() {
+                    commitAssociativeCandidate(candidate, client: sender)
+                    return true
+                }
+            }
+
+            // 3. Escape (0x35): Dismiss associative bar
+            if effectiveKeyCode == 0x35 {
+                associativeBarWindow.hide()
+                isNavigatingAssociativeWithShift = false
+                return true
+            }
+
+            // 4. Backspace (0x33): Dismiss associative bar and delete
+            if effectiveKeyCode == 0x33 {
+                associativeBarWindow.hide()
+                isNavigatingAssociativeWithShift = false
+                if !composer.isEmpty {
+                    handleBackspace(client: sender)
+                    return true
+                }
+                return false
+            }
+
+            // 5. Any other key (including Number keys 0~9, Zhuyin initials/tones, letters):
+            // Dismiss associative bar immediately and fall through to let normal composition proceed!
+            // Per user request, number keys must NOT intercept associative candidates.
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+        }
+
+        // In Mixed Chinese-English mode, support English punctuation `.`, `,`, and `"`
+        if composer.isMixedModeEnabled && !isOption {
+            // 1. Double quote `"` (Shift + ')
+            if char == "\"" || (isShift && effectiveKeyCode == 0x27) {
+                if composer.hasComposingComponents {
+                    finalizeInFlightSyllableAtCursor()
+                    hasPendingEnglishSpace = false
+                } else if hasPendingEnglishSpace {
+                    hasPendingEnglishSpace = false
+                    if !isPrecedingItemAtCursorSpace() {
+                        insertPunctuationAtCursor(" ")
+                    }
+                }
+                insertPunctuationAtCursor("\"")
+                updateMarkedText(client: sender)
+                return true
+            }
+
+            // 2. Unshifted or shifted `.` and `,` when in an English context
+            let isCommaKey = (!isShift && (char == "," || effectiveKeyCode == 0x2B)) || (isShift && (char == "<" || effectiveKeyCode == 0x2B))
+            let isPeriodKey = (!isShift && (char == "." || effectiveKeyCode == 0x2F)) || (isShift && (char == ">" || effectiveKeyCode == 0x2F))
+            if isCommaKey || isPeriodKey {
+                let punctStr = isCommaKey ? "," : "."
+                if composer.isCurrentInFlightEnglish {
+                    finalizeInFlightSyllableAtCursor()
+                    hasPendingEnglishSpace = false
+                    insertPunctuationAtCursor(punctStr)
+                    updateMarkedText(client: sender)
+                    return true
+                } else if !composer.hasComposingComponents && isPrecedingItemAtCursorEnglish() {
+                    // Place `,` or `.` directly attached to the English word (moving any pending space after `,`)
+                    let hadPendingSpace = hasPendingEnglishSpace
+                    hasPendingEnglishSpace = false
+                    insertPunctuationAtCursor(punctStr)
+                    if hadPendingSpace && isCommaKey {
+                        hasPendingEnglishSpace = true
+                    }
+                    updateMarkedText(client: sender)
+                    return true
+                }
+            }
+        }
+
+        // In Mixed Chinese-English-Numeric mode, support numeric keypad and time colon
+        if composer.isNumericModeEnabled {
+            let keypadChar: Character?
+            switch effectiveKeyCode {
+            case 0x52: keypadChar = "0"
+            case 0x53: keypadChar = "1"
+            case 0x54: keypadChar = "2"
+            case 0x55: keypadChar = "3"
+            case 0x56: keypadChar = "4"
+            case 0x57: keypadChar = "5"
+            case 0x58: keypadChar = "6"
+            case 0x59: keypadChar = "7"
+            case 0x5B: keypadChar = "8"
+            case 0x5C: keypadChar = "9"
+            case 0x41: keypadChar = "."
+            default: keypadChar = nil
+            }
+            if let kChar = keypadChar {
+                composer.appendKeypadCharacter(kChar)
+                hasPendingEnglishSpace = false
+                updateMarkedText(client: sender)
+                return true
+            }
+
+            if composer.isInFlightNumeric && (char == ":" || (isShift && effectiveKeyCode == 0x29)) {
+                _ = composer.handleKey(character: ":")
+                updateMarkedText(client: sender)
+                return true
+            }
+        }
+
         // Check for macOS Punctuation Shortcuts
         if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption) {
             // If in-flight Zhuyin components exist, finalize them (first tone)
+            hasPendingEnglishSpace = false
             finalizeInFlightSyllableAtCursor()
 
             let isSymbolPalette = (effectiveKeyCode == 0x0B || char == "B" || char == "b") && isShift && isOption
@@ -395,6 +594,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 1. Left Arrow (0x7B): Move caret / highlight left within composing text
         if effectiveKeyCode == 0x7B {
             if !composer.isEmpty {
+                hasPendingEnglishSpace = false
                 finalizeInFlightSyllableAtCursor()
                 cursorIndex = max(0, cursorIndex - 1)
                 updateMarkedText(client: sender)
@@ -406,6 +606,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 2. Right Arrow (0x7C): Move caret / highlight right within composing text
         if effectiveKeyCode == 0x7C {
             if !composer.isEmpty {
+                hasPendingEnglishSpace = false
                 finalizeInFlightSyllableAtCursor()
                 cursorIndex = min(composer.items.count, cursorIndex + 1)
                 updateMarkedText(client: sender)
@@ -417,6 +618,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 3. Down Arrow (0x7D): Open candidate window for the focused character or punctuation
         if effectiveKeyCode == 0x7D {
             if !composer.isEmpty {
+                hasPendingEnglishSpace = false
                 finalizeInFlightSyllableAtCursor()
                 showCandidateWindowForCursor(client: sender)
                 return true
@@ -435,6 +637,8 @@ public final class ZhuyinInputController: IMKInputController {
         // 5. Return / Enter (0x24): Commit finalized text
         if effectiveKeyCode == 0x24 {
             if !composer.isEmpty {
+                hasPendingEnglishSpace = false
+                finalizeInFlightSyllableAtCursor()
                 commitComposedText(client: sender)
                 return true
             }
@@ -472,17 +676,30 @@ public final class ZhuyinInputController: IMKInputController {
         // 9. Space Bar (0x31)
         if effectiveKeyCode == 0x31 {
             if composer.hasComposingComponents {
-                // Space acts as 1st tone (陰平聲)
+                let wasInFlightEnglish = composer.isMixedModeEnabled && composer.isCurrentInFlightEnglish
+                // Space acts as 1st tone (陰平聲) or English word completion
                 let prevCount = composer.items.count
                 _ = composer.handleKey(character: " ")
-                if composer.items.count > prevCount {
-                    onSyllableCompletedAtCursor()
+                let addedCount = composer.items.count - prevCount
+                if addedCount > 0 {
+                    onSyllablesCompletedAtCursor(count: addedCount)
                 }
+                hasPendingEnglishSpace = wasInFlightEnglish
                 updateMarkedText(client: sender)
                 return true
             }
             if !composer.items.isEmpty {
-                // Space triggers candidate window for focused character or punctuation
+                // In mixed mode, if cursor is right after a recognized English word, pressing Space inserts a space
+                // instead of opening the candidate window (Down Arrow opens the candidate window).
+                if composer.isMixedModeEnabled && isPrecedingItemAtCursorEnglish() {
+                    hasPendingEnglishSpace = false
+                    if !isPrecedingItemAtCursorSpace() {
+                        insertPunctuationAtCursor(" ")
+                    }
+                    updateMarkedText(client: sender)
+                    return true
+                }
+                // Otherwise, Space triggers candidate window for focused character or punctuation
                 showCandidateWindowForCursor(client: sender)
                 return true
             }
@@ -507,9 +724,16 @@ public final class ZhuyinInputController: IMKInputController {
         let result = composer.handleKey(character: firstChar)
 
         if result != .ignored {
-            if composer.items.count > prevCount {
-                // A new syllable completed (by tone key 3, 4, 6, 7)
-                onSyllableCompletedAtCursor()
+            let addedCount = composer.items.count - prevCount
+            if addedCount > 0 {
+                // One or more items completed (e.g. auto-finalized English/Zhuyin token + new syllable)
+                onSyllablesCompletedAtCursor(count: addedCount)
+                hasPendingEnglishSpace = false
+            } else if hasPendingEnglishSpace {
+                // Clear pending visual space if user starts typing non-letter Zhuyin keys (e.g. 2, 5, 8, 9, 0, ., ;)
+                if !EnglishWordRecognizer.shared.isAllASCIILetters(composer.currentRawKeys) {
+                    hasPendingEnglishSpace = false
+                }
             }
             updateMarkedText(client: sender)
             return true
@@ -528,39 +752,107 @@ public final class ZhuyinInputController: IMKInputController {
     /// Finalizes any in-flight Zhuyin components as a first-tone syllable at the current cursor position.
     private func finalizeInFlightSyllableAtCursor() {
         guard composer.hasComposingComponents else { return }
+        if composer.isNumericModeEnabled && (composer.isInFlightNumeric || (!composer.currentRawKeys.isEmpty && composer.currentRawKeys.allSatisfy({ $0.isNumber }))) {
+            let prevCount = composer.items.count
+            composer.finalizeInFlightForCommit()
+            let addedCount = composer.items.count - prevCount
+            if addedCount > 0 {
+                onSyllablesCompletedAtCursor(count: addedCount)
+            }
+            return
+        }
         let prevCount = composer.items.count
         _ = composer.handleKey(character: " ")
-        if composer.items.count > prevCount {
-            onSyllableCompletedAtCursor()
+        let addedCount = composer.items.count - prevCount
+        if addedCount > 0 {
+            onSyllablesCompletedAtCursor(count: addedCount)
         } else {
             composer.clearInFlight()
         }
     }
 
-    /// Called whenever a new syllable is completed (via tone key or space).
-    private func onSyllableCompletedAtCursor() {
-        let total = composer.items.count
-        guard total > 0 else { return }
+    private func isPrecedingItemAtCursorSpace() -> Bool {
+        guard cursorIndex > 0, cursorIndex <= composer.items.count else { return false }
+        if case .punctuation(let p) = composer.items[cursorIndex - 1], p == " " {
+            return true
+        }
+        return false
+    }
 
-        // Syllable was appended at the end of items by BopomofoComposer
-        guard let completedItem = composer.removeItem(at: total - 1) else { return }
-
-        // Insert at cursorIndex (supports inserting anywhere in the string)
-        let insertPos = min(max(0, cursorIndex), composer.items.count)
-        composer.insertItem(completedItem, at: insertPos)
-
-        // Shift userOverrides for subsequent characters right by 1
-        var shifted: [Int: String] = [:]
-        for (key, val) in userOverrides {
-            if key >= insertPos {
-                shifted[key + 1] = val
-            } else {
-                shifted[key] = val
+    private func isPrecedingItemAtCursorEnglish() -> Bool {
+        guard cursorIndex > 0, cursorIndex <= composer.items.count else { return false }
+        for idx in stride(from: cursorIndex - 1, through: 0, by: -1) {
+            if let ov = userOverrides[idx] {
+                let trimmed = ov.trimmingCharacters(in: .whitespaces)
+                if trimmed == "\"" { return true }
+                if trimmed == "," || trimmed == "." || trimmed.isEmpty { continue }
+                return EnglishWordRecognizer.shared.isAllASCIILetters(trimmed)
+            }
+            switch composer.items[idx] {
+            case .punctuation(let p):
+                if p == "\"" { return true }
+                if p == " " || p == "," || p == "." { continue }
+                return false
+            case .syllable(let syl):
+                if idx < cachedDecodedChars.count {
+                    let trimmed = cachedDecodedChars[idx].trimmingCharacters(in: .whitespaces)
+                    if EnglishWordRecognizer.shared.isAllASCIILetters(trimmed) {
+                        return true
+                    }
+                }
+                guard !syl.rawKeys.isEmpty, EnglishWordRecognizer.shared.isAllASCIILetters(syl.rawKeys) else {
+                    return false
+                }
+                if EnglishWordRecognizer.shared.containsUppercaseLetter(syl.rawKeys) {
+                    return true
+                }
+                if syl.tone == .first && syl.overwriteCount >= 1 && EnglishWordRecognizer.shared.isRecognizedEnglishWord(syl.rawKeys) {
+                    return true
+                }
+                let lowerRaw = syl.rawKeys.lowercased()
+                if syl.tone == .first && ((lowerRaw.count >= 2 && EnglishWordRecognizer.curatedShortWords.contains(lowerRaw)) || lowerRaw == "a" || lowerRaw == "i") {
+                    return true
+                }
+                return false
             }
         }
-        userOverrides = shifted
+        return false
+    }
 
-        cursorIndex = insertPos + 1
+    /// Called whenever one or more new syllables are completed (via tone key, space, or mixed-mode auto-split).
+    private func onSyllableCompletedAtCursor() {
+        onSyllablesCompletedAtCursor(count: 1)
+    }
+
+    private func onSyllablesCompletedAtCursor(count: Int) {
+        guard count > 0 else { return }
+        let total = composer.items.count
+        guard total >= count else { return }
+
+        var newlyAdded: [CompositionItem] = []
+        newlyAdded.reserveCapacity(count)
+        for _ in 0..<count {
+            if let item = composer.removeItem(at: composer.items.count - 1) {
+                newlyAdded.append(item)
+            }
+        }
+        newlyAdded.reverse()
+
+        for completedItem in newlyAdded {
+            let insertPos = min(max(0, cursorIndex), composer.items.count)
+            composer.insertItem(completedItem, at: insertPos)
+
+            var shifted: [Int: String] = [:]
+            for (key, val) in userOverrides {
+                if key >= insertPos {
+                    shifted[key + 1] = val
+                } else {
+                    shifted[key] = val
+                }
+            }
+            userOverrides = shifted
+            cursorIndex = insertPos + 1
+        }
     }
 
     /// Inserts a punctuation mark at current cursor position.
@@ -607,7 +899,7 @@ public final class ZhuyinInputController: IMKInputController {
                 }
             }
             let decoded = engine.decode(syllables: runSyls, runId: runStart, topK: 1, updateHistory: false)
-            let chars = Array(decoded.bestText)
+            let chars = decoded.candidates.first?.slotTexts ?? Array(decoded.bestText).map(String.init)
             let offset = prevIdx - runStart
             if offset < chars.count {
                 return String(chars[offset])
@@ -623,6 +915,9 @@ public final class ZhuyinInputController: IMKInputController {
     private func showCandidateWindowForCursor(client sender: Any!, customCandidates: [String]? = nil) {
         let items = composer.items
         guard !items.isEmpty else { return }
+
+        associativeBarWindow.hide()
+        isNavigatingAssociativeWithShift = false
 
         // When caret is behind an item (cursorIndex > 0), target that item (cursorIndex - 1).
         // When caret is at position 0, target the first item (index 0).
@@ -706,19 +1001,26 @@ public final class ZhuyinInputController: IMKInputController {
         // Obtain caret rectangle from client
         var caretRect = NSRect.zero
         if let client = sender as? IMKTextInput {
-            _ = client.attributes(forCharacterIndex: targetIdx, lineHeightRectangle: &caretRect)
+            let utf16Idx = (targetIdx <= cachedDecodedChars.count)
+                ? cachedDecodedChars[0..<targetIdx].joined().utf16.count
+                : targetIdx
+            _ = client.attributes(forCharacterIndex: utf16Idx, lineHeightRectangle: &caretRect)
             if caretRect == .zero || caretRect.width == 0 {
                 var actualRange = NSRange(location: NSNotFound, length: 0)
-                caretRect = client.firstRect(forCharacterRange: NSRange(location: targetIdx, length: 1), actualRange: &actualRange)
+                caretRect = client.firstRect(forCharacterRange: NSRange(location: utf16Idx, length: 1), actualRange: &actualRange)
             }
             if caretRect == .zero || caretRect.width == 0 {
-                if targetIdx > 0 {
-                    _ = client.attributes(forCharacterIndex: targetIdx - 1, lineHeightRectangle: &caretRect)
+                if utf16Idx > 0 {
+                    _ = client.attributes(forCharacterIndex: utf16Idx - 1, lineHeightRectangle: &caretRect)
                 }
             }
         }
         if caretRect == .zero || caretRect.width == 0 {
             caretRect = NSRect(origin: NSEvent.mouseLocation, size: CGSize(width: 20, height: 20))
+        }
+
+        if caretRect != .zero && (caretRect.origin.x > 10 || caretRect.origin.y > 10) {
+            self.lastKnownCaretRect = caretRect
         }
 
         var initialIndex = 0
@@ -808,6 +1110,8 @@ public final class ZhuyinInputController: IMKInputController {
     private func handleBackspace(client sender: Any!) {
         if composer.hasComposingComponents {
             _ = composer.handleBackspace()
+        } else if hasPendingEnglishSpace {
+            hasPendingEnglishSpace = false
         } else if !composer.items.isEmpty {
             if cursorIndex > 0 {
                 // Delete the item immediately preceding the caret
@@ -911,8 +1215,23 @@ public final class ZhuyinInputController: IMKInputController {
                         runSyllables.append(s)
                         idx += 1
                     }
-                    let decoded = engine.decode(syllables: runSyllables, runId: runStart, topK: 1)
-                    var runChars = Array(decoded.bestText).map(String.init)
+                    let precededByEng: Bool = {
+                        guard composer.isMixedModeEnabled, runStart > 0 else { return false }
+                        for backIdx in stride(from: runStart - 1, through: 0, by: -1) {
+                            let backStr = chars[backIdx].trimmingCharacters(in: .whitespaces)
+                            if backStr == "\"" { return true }
+                            if backStr == "," || backStr == "." || backStr.isEmpty { continue }
+                            return EnglishWordRecognizer.shared.isAllASCIILetters(backStr)
+                        }
+                        return false
+                    }()
+                    let decoded = engine.decode(
+                        syllables: runSyllables,
+                        runId: runStart,
+                        topK: 1,
+                        precededByEnglish: precededByEng
+                    )
+                    var runChars = decoded.candidates.first?.slotTexts ?? Array(decoded.bestText).map(String.init)
                     if runChars.count != runSyllables.count {
                         runChars = runSyllables.map {
                             let text = engine.decode(syllables: [$0], topK: 1, updateHistory: false).bestText
@@ -930,9 +1249,21 @@ public final class ZhuyinInputController: IMKInputController {
         // Safe insertion position
         let safeCursor = min(max(0, cursorIndex), chars.count)
 
-        // 3. Assemble fullText
-        let before = chars[0..<safeCursor].joined()
+        // 3. Assemble fullText (with smart space after English word when pending or typing next English word)
+        var before = chars[0..<safeCursor].joined()
         let after = chars[safeCursor...].joined()
+        if composer.isMixedModeEnabled && !before.hasSuffix(" ") {
+            let precedingIsEnglish = isPrecedingItemAtCursorEnglish()
+            if hasPendingEnglishSpace {
+                if inFlight.isEmpty || EnglishWordRecognizer.shared.isAllASCIILetters(inFlight) {
+                    before += " "
+                }
+            } else if precedingIsEnglish && !inFlight.isEmpty && EnglishWordRecognizer.shared.isAllASCIILetters(inFlight) {
+                // Defensive safety net: if preceding item is an English word and user is typing next English word,
+                // ensure a space visually separates them even if hasPendingEnglishSpace was somehow cleared
+                before += " "
+            }
+        }
         let fullText = before + inFlight + after
 
         // 4. Determine selection range:
@@ -967,6 +1298,24 @@ public final class ZhuyinInputController: IMKInputController {
             selectionRange: displayInfo.selectionRange,
             replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
         )
+
+        // Capture current caret position while marked text is active
+        var rect = NSRect.zero
+        let selLoc = displayInfo.selectionRange.location
+        let queryIdx = max(0, selLoc > 0 ? selLoc - 1 : 0)
+        _ = client.attributes(forCharacterIndex: queryIdx, lineHeightRectangle: &rect)
+        if rect == .zero || rect.width == 0 {
+            var actualRange = NSRange(location: NSNotFound, length: 0)
+            rect = client.firstRect(forCharacterRange: NSRange(location: queryIdx, length: 1), actualRange: &actualRange)
+        }
+        if rect != .zero && (rect.origin.x > 10 || rect.origin.y > 10) {
+            if selLoc > 0 {
+                rect.origin.x += (rect.width > 0 ? rect.width : 16.0)
+            }
+            self.lastKnownCaretRect = rect
+        }
+
+        updateAssociativeBarIfNeeded(client: sender)
     }
 
     private func clearMarkedText(client sender: Any!) {
@@ -976,13 +1325,20 @@ public final class ZhuyinInputController: IMKInputController {
             selectionRange: NSRange(location: 0, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
         )
+        if composer.isEmpty {
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+        }
     }
 
     private func commitComposedText(client sender: Any!) {
         guard let client = sender as? IMKTextInput else { return }
+        hasPendingEnglishSpace = false
+        finalizeInFlightSyllableAtCursor()
         // Ensure internal cursor is positioned at the very end of the composed items
         cursorIndex = composer.items.count
         let displayInfo = buildDisplayString()
+        var committedChineseWord: String? = nil
         if !displayInfo.fullText.isEmpty {
             let fullLen = displayInfo.fullText.utf16.count
             // 1. Explicitly move client selection to the end of the marked text before inserting
@@ -991,6 +1347,21 @@ public final class ZhuyinInputController: IMKInputController {
                 selectionRange: NSRange(location: fullLen, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
+
+            // Capture the caret position AT THE VERY END OF THE COMMITTED TEXT right before inserting
+            if fullLen > 0 {
+                var rect = NSRect.zero
+                let queryIdx = fullLen - 1
+                _ = client.attributes(forCharacterIndex: queryIdx, lineHeightRectangle: &rect)
+                if rect == .zero || rect.width == 0 {
+                    var actualRange = NSRange(location: NSNotFound, length: 0)
+                    rect = client.firstRect(forCharacterRange: NSRange(location: queryIdx, length: 1), actualRange: &actualRange)
+                }
+                if rect != .zero && (rect.origin.x > 10 || rect.origin.y > 10) {
+                    rect.origin.x += (rect.width > 0 ? rect.width : 16.0)
+                    self.lastKnownCaretRect = rect
+                }
+            }
 
             // 2. Insert the committed text into the document
             client.insertText(displayInfo.fullText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
@@ -1001,8 +1372,184 @@ public final class ZhuyinInputController: IMKInputController {
                 committedText: displayInfo.fullText,
                 userOverrides: userOverrides
             )
+
+            if HaoZhuyinPreferences.shared.isAssociativePhraseEnabled {
+                committedChineseWord = extractLastChineseWord(from: displayInfo.fullText)
+            }
         }
         resetState()
+
+        // 3. Show associative phrase bar if enabled and word found
+        if let word = committedChineseWord {
+            showAssociativeBar(after: word, client: client)
+        }
+    }
+
+    // MARK: - Associative Phrase Prediction (聯想詞) Operations
+
+    /// Checks and updates the associative prediction bar based on current composition or recently committed text.
+    private func updateAssociativeBarIfNeeded(client sender: Any!) {
+        guard HaoZhuyinPreferences.shared.isAssociativePhraseEnabled else {
+            if associativeBarWindow.isVisible {
+                associativeBarWindow.hide()
+                isNavigatingAssociativeWithShift = false
+            }
+            return
+        }
+
+        // 1. If candidate window (選字窗) is open, associative bar must stay hidden
+        if isSelectingCandidate {
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+            return
+        }
+
+        // 2. If user is in the middle of typing Zhuyin components for a syllable (e.g. ㄍ, ㄍㄨ), hide
+        if composer.hasComposingComponents {
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+            return
+        }
+
+        // 3. If composer has items and cursorIndex > 0:
+        if !composer.items.isEmpty && cursorIndex > 0 {
+            let maxIdx = min(cursorIndex, cachedDecodedChars.count)
+            let textBeforeCursor = cachedDecodedChars.prefix(maxIdx).joined()
+            if let word = extractLastChineseWord(from: textBeforeCursor), let client = sender as? IMKTextInput {
+                showAssociativeBar(after: word, client: client)
+                return
+            }
+        }
+
+        // Otherwise (composer empty or no Chinese word before cursor), hide
+        associativeBarWindow.hide()
+        isNavigatingAssociativeWithShift = false
+    }
+
+    private func extractLastChineseWord(from text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lastChar = trimmed.last, "。！？\n".contains(lastChar) {
+            return nil
+        }
+        var hanChars: [Character] = []
+        for ch in trimmed.reversed() {
+            if let scalar = ch.unicodeScalars.first,
+               (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF) ||
+               (scalar.value >= 0x3400 && scalar.value <= 0x4DBF) ||
+               (scalar.value >= 0x20000 && scalar.value <= 0x2A6DF) {
+                hanChars.append(ch)
+                if hanChars.count >= 8 { break }
+            } else {
+                if !hanChars.isEmpty { break }
+            }
+        }
+        guard !hanChars.isEmpty else { return nil }
+        return String(hanChars.reversed())
+    }
+
+    private func showAssociativeBar(after word: String, client: IMKTextInput) {
+        guard HaoZhuyinPreferences.shared.isAssociativePhraseEnabled else { return }
+        self.currentClient = client
+        lastCommittedWordForAssociation = word
+        let candidates = engine.associativePhrases(after: word, maxCount: 9)
+        guard !candidates.isEmpty else {
+            associativeBarWindow.hide()
+            return
+        }
+
+        var caretRect = NSRect.zero
+        if self.lastKnownCaretRect != .zero && (self.lastKnownCaretRect.origin.x > 10 || self.lastKnownCaretRect.origin.y > 10) {
+            caretRect = self.lastKnownCaretRect
+        } else {
+            let selRange = client.selectedRange()
+            if selRange.location != NSNotFound {
+                var actual = NSRange(location: NSNotFound, length: 0)
+                let r = client.firstRect(forCharacterRange: NSRange(location: max(0, selRange.location - 1), length: 1), actualRange: &actual)
+                if r != .zero && r.width > 0 && (r.origin.x > 10 || r.origin.y > 10) {
+                    caretRect = r
+                } else {
+                    var attrRect = NSRect.zero
+                    if client.attributes(forCharacterIndex: max(0, selRange.location - 1), lineHeightRectangle: &attrRect) != nil {
+                        if attrRect != .zero && attrRect.width > 0 && (attrRect.origin.x > 10 || attrRect.origin.y > 10) {
+                            caretRect = attrRect
+                        }
+                    }
+                }
+            }
+            if caretRect == .zero || (caretRect.origin.x <= 10 && caretRect.origin.y <= 10) {
+                caretRect = NSRect(origin: NSEvent.mouseLocation, size: CGSize(width: 20, height: 20))
+            }
+        }
+
+        associativeBarWindow.show(candidates: candidates, at: caretRect)
+    }
+
+    private func commitAssociativeCandidate(_ candidate: String, client sender: Any!) {
+        guard let client = sender as? IMKTextInput else { return }
+        hasPendingEnglishSpace = false
+        finalizeInFlightSyllableAtCursor()
+
+        let precedingWord: String?
+        if !composer.isEmpty {
+            let displayInfo = buildDisplayString()
+            let composedText = displayInfo.fullText
+            let combinedText = composedText + candidate
+            let fullLen = combinedText.utf16.count
+
+            // Explicitly set marked text with the combined text and caret at the end
+            client.setMarkedText(
+                NSAttributedString(string: combinedText),
+                selectionRange: NSRange(location: fullLen, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+
+            // Capture the caret position AT THE VERY END OF THE COMBINED TEXT right before inserting
+            var rect = NSRect.zero
+            let queryIdx = max(0, fullLen - 1)
+            _ = client.attributes(forCharacterIndex: queryIdx, lineHeightRectangle: &rect)
+            if rect == .zero || rect.width == 0 {
+                var actualRange = NSRange(location: NSNotFound, length: 0)
+                rect = client.firstRect(forCharacterRange: NSRange(location: queryIdx, length: 1), actualRange: &actualRange)
+            }
+            if rect != .zero && (rect.origin.x > 10 || rect.origin.y > 10) {
+                rect.origin.x += (rect.width > 0 ? rect.width : 16.0)
+                self.lastKnownCaretRect = rect
+            }
+
+            // Insert combined text into document
+            client.insertText(combinedText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+
+            // Trigger adaptive learning on the composed portion
+            engine.learnCommittedSentence(
+                items: composer.items,
+                committedText: composedText,
+                userOverrides: userOverrides
+            )
+
+            precedingWord = extractLastChineseWord(from: composedText) ?? lastCommittedWordForAssociation
+            resetState()
+        } else {
+            precedingWord = lastCommittedWordForAssociation
+            client.insertText(candidate, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+
+            let charWidth = (self.lastKnownCaretRect.width > 0) ? self.lastKnownCaretRect.width : 16.0
+            self.lastKnownCaretRect.origin.x += CGFloat(candidate.count) * charWidth
+        }
+
+        // Record bigram transition in user lexicon if previous word existed
+        if let prevWord = precedingWord {
+            engine.userLexicon.recordBigram(prev: prevWord, next: candidate)
+        }
+        lastCommittedWordForAssociation = candidate
+
+        // Chain associative prediction (連鎖聯想)
+        if HaoZhuyinPreferences.shared.isAssociativePhraseEnabled {
+            showAssociativeBar(after: candidate, client: client)
+        } else {
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+        }
     }
 
     // MARK: - Menu Bar Menu (Input Method Menu)
@@ -1010,8 +1557,8 @@ public final class ZhuyinInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu()
 
-        // 1. Version title (simplified to "好注音 V1.0.1")
-        let titleItem = NSMenuItem(title: "好注音 V1.0.1", action: nil, keyEquivalent: "")
+        // 1. Version title (simplified to "好注音 V1.0.2")
+        let titleItem = NSMenuItem(title: "好注音 V1.0.2", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
@@ -1053,6 +1600,39 @@ public final class ZhuyinInputController: IMKInputController {
         spatialItem.target = self
         spatialItem.state = isSpatialEnabled ? .on : .off
         menu.addItem(spatialItem)
+
+        // 4. Mixed Chinese-English Typing (中英混打) Toggle
+        let isMixedEnabled = HaoZhuyinPreferences.shared.isMixedModeEnabled
+        let mixedItem = NSMenuItem(
+            title: "中英混打",
+            action: #selector(toggleMixedModeAction(_:)),
+            keyEquivalent: ""
+        )
+        mixedItem.target = self
+        mixedItem.state = isMixedEnabled ? .on : .off
+        menu.addItem(mixedItem)
+
+        // 5. Mixed Chinese-English-Numeric Typing (中英數混打) Toggle
+        let isNumericEnabled = HaoZhuyinPreferences.shared.isMixedNumericModeEnabled
+        let numericItem = NSMenuItem(
+            title: "中英數混打",
+            action: #selector(toggleMixedNumericModeAction(_:)),
+            keyEquivalent: ""
+        )
+        numericItem.target = self
+        numericItem.state = isNumericEnabled ? .on : .off
+        menu.addItem(numericItem)
+
+        // 6. Associative Phrase Prediction (聯想詞) Toggle
+        let isAssociativeEnabled = HaoZhuyinPreferences.shared.isAssociativePhraseEnabled
+        let associativeItem = NSMenuItem(
+            title: "聯想詞",
+            action: #selector(toggleAssociativePhraseAction(_:)),
+            keyEquivalent: ""
+        )
+        associativeItem.target = self
+        associativeItem.state = isAssociativeEnabled ? .on : .off
+        menu.addItem(associativeItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1125,6 +1705,28 @@ public final class ZhuyinInputController: IMKInputController {
         let current = HaoZhuyinPreferences.shared.isSpatialToleranceEnabled
         NSLog("[HaoZhuyin] Menu: spatial tolerance -> \(!current)")
         HaoZhuyinPreferences.shared.isSpatialToleranceEnabled = !current
+    }
+
+    @objc private func toggleMixedModeAction(_ sender: Any?) {
+        let current = HaoZhuyinPreferences.shared.isMixedModeEnabled
+        NSLog("[HaoZhuyin] Menu: mixed Chinese-English mode -> \(!current)")
+        HaoZhuyinPreferences.shared.isMixedModeEnabled = !current
+    }
+
+    @objc private func toggleMixedNumericModeAction(_ sender: Any?) {
+        let current = HaoZhuyinPreferences.shared.isMixedNumericModeEnabled
+        NSLog("[HaoZhuyin] Menu: mixed Chinese-English-Numeric mode -> \(!current)")
+        HaoZhuyinPreferences.shared.isMixedNumericModeEnabled = !current
+    }
+
+    @objc private func toggleAssociativePhraseAction(_ sender: Any?) {
+        let current = HaoZhuyinPreferences.shared.isAssociativePhraseEnabled
+        NSLog("[HaoZhuyin] Menu: associative phrase mode -> \(!current)")
+        HaoZhuyinPreferences.shared.isAssociativePhraseEnabled = !current
+        if current {
+            associativeBarWindow.hide()
+            isNavigatingAssociativeWithShift = false
+        }
     }
 
     @objc private func togglePauseLearningAction(_ sender: Any?) {

@@ -82,6 +82,15 @@ public enum PunctuationTable {
         if let list = candidateMap[punctuation] {
             return Array(list.prefix(maxCount))
         }
+        if punctuation == "," {
+            return [",", "，", "、", "；"]
+        }
+        if punctuation == "." {
+            return [".", "。", "……", "⋯⋯", "・", "·"]
+        }
+        if punctuation == "\"" {
+            return ["\"", "”", "“", "「", "」", "『", "』"]
+        }
         return [punctuation]
     }
 

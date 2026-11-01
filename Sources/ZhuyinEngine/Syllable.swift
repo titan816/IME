@@ -56,22 +56,37 @@ public struct Syllable: Sendable, Hashable, Equatable, CustomStringConvertible {
     /// Canonical normalized string (Initial + Medial + Rhyme + ToneSymbol).
     public let raw: String
 
-    public init(initial: Character? = nil, medial: Character? = nil, rhyme: Character? = nil, tone: Tone = .first) {
+    /// Raw ASCII keyboard characters typed to form this syllable (used in mixed Chinese-English mode).
+    public let rawKeys: String
+
+    /// Number of Zhuyin slot overwrites or out-of-order component collisions during composition.
+    public let overwriteCount: Int
+
+    public init(
+        initial: Character? = nil,
+        medial: Character? = nil,
+        rhyme: Character? = nil,
+        tone: Tone = .first,
+        rawKeys: String = "",
+        overwriteCount: Int = 0
+    ) {
         self.initial = initial
         self.medial = medial
         self.rhyme = rhyme
         self.tone = tone
+        self.rawKeys = rawKeys
+        self.overwriteCount = overwriteCount
 
         var str = ""
         if let initial = initial { str.append(initial) }
         if let medial = medial { str.append(medial) }
         if let rhyme = rhyme { str.append(rhyme) }
         str.append(tone.symbol)
-        self.raw = str
+        self.raw = str.isEmpty && !rawKeys.isEmpty ? rawKeys : str
     }
 
     /// Parses a single Zhuyin token string (e.g. "ㄐㄧㄣ", "ㄑㄧˋ", "˙ㄉㄜ", "ㄉㄜ˙", "ㄏㄣˇ").
-    public init?(parsing string: String) {
+    public init?(parsing string: String, rawKeys: String = "", overwriteCount: Int = 0) {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -116,6 +131,8 @@ public struct Syllable: Sendable, Hashable, Equatable, CustomStringConvertible {
         self.medial = medial
         self.rhyme = rhyme
         self.tone = tone
+        self.rawKeys = rawKeys
+        self.overwriteCount = overwriteCount
 
         var str = ""
         if let initial = initial { str.append(initial) }
@@ -123,6 +140,22 @@ public struct Syllable: Sendable, Hashable, Equatable, CustomStringConvertible {
         if let rhyme = rhyme { str.append(rhyme) }
         str.append(tone.symbol)
         self.raw = str.isEmpty ? String(remaining) : str
+    }
+
+    public static func == (lhs: Syllable, rhs: Syllable) -> Bool {
+        return lhs.initial == rhs.initial &&
+               lhs.medial == rhs.medial &&
+               lhs.rhyme == rhs.rhyme &&
+               lhs.tone == rhs.tone &&
+               lhs.raw == rhs.raw
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(initial)
+        hasher.combine(medial)
+        hasher.combine(rhyme)
+        hasher.combine(tone)
+        hasher.combine(raw)
     }
 
     public var description: String {

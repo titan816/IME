@@ -6,12 +6,15 @@ public struct CandidatePath: Sendable, CustomStringConvertible {
     public let words: [String]
     public let totalCost: Double
     public let syllables: [Syllable]
+    /// 1-to-1 text per syllable slot (each Chinese character or single-slot English word occupies 1 element).
+    public let slotTexts: [String]
 
-    public init(text: String, words: [String], totalCost: Double, syllables: [Syllable] = []) {
+    public init(text: String, words: [String], totalCost: Double, syllables: [Syllable] = [], slotTexts: [String] = []) {
         self.text = text
         self.words = words
         self.totalCost = totalCost
         self.syllables = syllables
+        self.slotTexts = slotTexts.isEmpty ? Array(text).map(String.init) : slotTexts
     }
 
     public var description: String {
@@ -86,7 +89,15 @@ public final class ViterbiDecoder: Sendable {
                 let compoundBonus = (spanLength >= 2 && isExactMatch) ? Double(spanLength - 1) * 2.8 : 0.0
 
                 for (u, uIndices) in validIncoming {
-                    let transCost = lexicon.transitionCost(from: u.word, to: v.word)
+                    let transCost: Double
+                    if v.word != Lexicon.sentenceEnd &&
+                       lexicon.unigramCosts[v.word] == nil &&
+                       lexicon.bigramCosts[BigramKey(prev: u.word, next: v.word)] == nil {
+                        // Node with explicit unigramCost not in base lexicon (e.g. recognized English word or OOV node)
+                        transCost = v.unigramCost + lexicon.backoffPenalty
+                    } else {
+                        transCost = lexicon.transitionCost(from: u.word, to: v.word)
+                    }
 
                     for hypIdx in uIndices {
                         let prevCost = pool[hypIdx].cost
@@ -126,6 +137,7 @@ public final class ViterbiDecoder: Sendable {
             // Backtrack path
             var words = [String]()
             var syllables = [Syllable]()
+            var slotTexts = [String]()
             var current: Int? = finalHyp.prevIndex
             while let idx = current {
                 let h = pool[idx]
@@ -133,20 +145,41 @@ public final class ViterbiDecoder: Sendable {
                 if node.id != lattice.startNode.id && node.id != lattice.endNode.id {
                     words.append(node.word)
                     syllables.append(contentsOf: node.syllables.reversed())
+                    let span = node.end - node.start
+                    if span <= 1 {
+                        slotTexts.append(node.word)
+                    } else {
+                        let chars = Array(node.word).map(String.init)
+                        if chars.count == span {
+                            slotTexts.append(contentsOf: chars.reversed())
+                        } else {
+                            slotTexts.append(node.word)
+                        }
+                    }
                 }
                 current = h.prevIndex
             }
             words.reverse()
             syllables.reverse()
+            slotTexts.reverse()
 
-            let text = words.joined()
+            // Insert a space between adjacent ASCII English words in `slotTexts` and `text`
+            if slotTexts.count >= 2 {
+                for k in 0..<(slotTexts.count - 1) {
+                    if Self.isASCIIWord(slotTexts[k]) && Self.isASCIIWord(slotTexts[k + 1]) {
+                        slotTexts[k] += " "
+                    }
+                }
+            }
+            let text = Self.joinWordsWithEnglishSpacing(words)
             if !seenTexts.contains(text) {
                 seenTexts.insert(text)
                 candidates.append(CandidatePath(
                     text: text,
                     words: words,
                     totalCost: finalHyp.cost,
-                    syllables: syllables
+                    syllables: syllables,
+                    slotTexts: slotTexts
                 ))
                 if candidates.count >= topK {
                     break
@@ -155,5 +188,30 @@ public final class ViterbiDecoder: Sendable {
         }
 
         return candidates
+    }
+
+    private static func isASCIIWord(_ str: String) -> Bool {
+        guard !str.isEmpty else { return false }
+        for scalar in str.unicodeScalars {
+            let v = scalar.value
+            let isLetterOrDigit = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 45
+            if !isLetterOrDigit {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func joinWordsWithEnglishSpacing(_ words: [String]) -> String {
+        guard !words.isEmpty else { return "" }
+        var result = words[0]
+        for i in 1..<words.count {
+            if isASCIIWord(words[i - 1]) && isASCIIWord(words[i]) {
+                result += " " + words[i]
+            } else {
+                result += words[i]
+            }
+        }
+        return result
     }
 }
