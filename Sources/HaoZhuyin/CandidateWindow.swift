@@ -14,6 +14,7 @@ public final class CandidateWindow: NSPanel {
     public let pageSize: Int = 9
 
     public private(set) var candidates: [String] = []
+    public private(set) var deletableCandidates: Set<String> = []
     public private(set) var selectedIndex: Int = 0
     public private(set) var currentPage: Int = 0
 
@@ -29,6 +30,7 @@ public final class CandidateWindow: NSPanel {
     }
 
     public var onCandidateSelected: ((String) -> Void)?
+    public var onCandidateDeleted: ((String) -> Void)?
 
     public var totalPages: Int {
         return max(1, (candidates.count + pageSize - 1) / pageSize)
@@ -110,7 +112,12 @@ public final class CandidateWindow: NSPanel {
     }
 
     /// Displays the candidate list at the caret rectangle.
-    public func show(candidates: [String], selectedIndex: Int = 0, at caretRect: NSRect) {
+    public func show(
+        candidates: [String],
+        deletableCandidates: Set<String> = [],
+        selectedIndex: Int = 0,
+        at caretRect: NSRect
+    ) {
         guard !candidates.isEmpty else {
             hide()
             return
@@ -124,6 +131,7 @@ public final class CandidateWindow: NSPanel {
 
         self.currentCaretRect = caretRect
         self.candidates = candidates
+        self.deletableCandidates = deletableCandidates
         self.selectedIndex = min(max(0, selectedIndex), candidates.count - 1)
         self.currentPage = self.selectedIndex / pageSize
 
@@ -136,6 +144,7 @@ public final class CandidateWindow: NSPanel {
     public func hide() {
         orderOut(nil)
         candidates.removeAll()
+        deletableCandidates.removeAll()
         selectedIndex = 0
         currentPage = 0
     }
@@ -258,10 +267,19 @@ public final class CandidateWindow: NSPanel {
         let end = min(start + pageSize, candidates.count)
 
         for (offset, cand) in candidates[start..<end].enumerated() {
-            let pill = CandidatePillView(index: offset + 1, text: cand, isVertical: orientation == .vertical)
+            let isDeletable = deletableCandidates.contains(cand)
+            let pill = CandidatePillView(
+                index: offset + 1,
+                text: cand,
+                isVertical: orientation == .vertical,
+                isDeletable: isDeletable
+            )
             let candidateText = cand
             pill.onSelect = { [weak self] in
                 self?.onCandidateSelected?(candidateText)
+            }
+            pill.onDelete = { [weak self] in
+                self?.onCandidateDeleted?(candidateText)
             }
             candidateViews.append(pill)
             stackView.addArrangedSubview(pill)
@@ -279,7 +297,8 @@ public final class CandidateWindow: NSPanel {
             for cand in candidates[start..<end] {
                 let attrStr = NSAttributedString(string: cand, attributes: [.font: font])
                 let textW = attrStr.size().width
-                let totalW = ceil(textW + 48)
+                let deleteExtra: CGFloat = deletableCandidates.contains(cand) ? 26 : 0
+                let totalW = ceil(textW + 48 + deleteExtra)
                 if totalW > maxCandidateWidth {
                     maxCandidateWidth = totalW
                 }
@@ -308,9 +327,20 @@ public final class CandidateWindow: NSPanel {
 private final class CandidatePillView: NSView {
     private let badgeLabel = NSTextField(labelWithString: "")
     private let textLabel = NSTextField(labelWithString: "")
+    private let deleteLabel = NSTextField(labelWithString: "✕")
     private let isVertical: Bool
+    private let isDeletable: Bool
+    private var trackingArea: NSTrackingArea?
+    private var isDeleteHovered: Bool = false {
+        didSet {
+            if isDeleteHovered != oldValue {
+                updateAppearance()
+            }
+        }
+    }
 
     var onSelect: (() -> Void)?
+    var onDelete: (() -> Void)?
 
     var isSelected: Bool = false {
         didSet {
@@ -318,8 +348,9 @@ private final class CandidatePillView: NSView {
         }
     }
 
-    init(index: Int, text: String, isVertical: Bool = false) {
+    init(index: Int, text: String, isVertical: Bool = false, isDeletable: Bool = false) {
         self.isVertical = isVertical
+        self.isDeletable = isDeletable
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 6
@@ -342,33 +373,87 @@ private final class CandidatePillView: NSView {
         addSubview(badgeLabel)
         addSubview(textLabel)
 
+        if isDeletable {
+            deleteLabel.font = NSFont.systemFont(ofSize: 10, weight: .bold)
+            deleteLabel.alignment = .center
+            deleteLabel.isSelectable = false
+            deleteLabel.isEditable = false
+            deleteLabel.wantsLayer = true
+            deleteLabel.layer?.cornerRadius = 8
+            deleteLabel.layer?.masksToBounds = true
+            deleteLabel.toolTip = "刪除此學習詞彙 (Fn+Delete)"
+            deleteLabel.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(deleteLabel)
+        }
+
         if isVertical {
-            NSLayoutConstraint.activate([
-                badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-                badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-                badgeLabel.widthAnchor.constraint(equalToConstant: 16),
+            if isDeletable {
+                NSLayoutConstraint.activate([
+                    badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+                    badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    badgeLabel.widthAnchor.constraint(equalToConstant: 16),
 
-                textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 6),
-                textLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
-                textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-                textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
-                textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
+                    textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 6),
+                    textLabel.trailingAnchor.constraint(lessThanOrEqualTo: deleteLabel.leadingAnchor, constant: -6),
+                    textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
+                    textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
 
-                heightAnchor.constraint(equalToConstant: 28)
-            ])
+                    deleteLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                    deleteLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    deleteLabel.widthAnchor.constraint(equalToConstant: 16),
+                    deleteLabel.heightAnchor.constraint(equalToConstant: 16),
+
+                    heightAnchor.constraint(equalToConstant: 28)
+                ])
+            } else {
+                NSLayoutConstraint.activate([
+                    badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+                    badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    badgeLabel.widthAnchor.constraint(equalToConstant: 16),
+
+                    textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 6),
+                    textLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+                    textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
+                    textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
+
+                    heightAnchor.constraint(equalToConstant: 28)
+                ])
+            }
         } else {
-            NSLayoutConstraint.activate([
-                badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-                badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            if isDeletable {
+                NSLayoutConstraint.activate([
+                    badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+                    badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-                textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 4),
-                textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-                textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-                textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
-                textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
+                    textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 4),
+                    textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
+                    textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
 
-                heightAnchor.constraint(greaterThanOrEqualToConstant: 26)
-            ])
+                    deleteLabel.leadingAnchor.constraint(equalTo: textLabel.trailingAnchor, constant: 5),
+                    deleteLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                    deleteLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    deleteLabel.widthAnchor.constraint(equalToConstant: 16),
+                    deleteLabel.heightAnchor.constraint(equalToConstant: 16),
+
+                    heightAnchor.constraint(greaterThanOrEqualToConstant: 26)
+                ])
+            } else {
+                NSLayoutConstraint.activate([
+                    badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+                    badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+                    textLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 4),
+                    textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+                    textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    textLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
+                    textLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
+
+                    heightAnchor.constraint(greaterThanOrEqualToConstant: 26)
+                ])
+            }
         }
 
         updateAppearance()
@@ -376,6 +461,33 @@ private final class CandidatePillView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+            trackingArea = nil
+        }
+        guard isDeletable else { return }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard isDeletable else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        isDeleteHovered = deleteLabel.frame.insetBy(dx: -4, dy: -4).contains(localPoint)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isDeleteHovered = false
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -386,6 +498,14 @@ private final class CandidatePillView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if isDeletable {
+            let localPoint = convert(event.locationInWindow, from: nil)
+            let hitRect = deleteLabel.frame.insetBy(dx: -6, dy: -6)
+            if hitRect.contains(localPoint) {
+                onDelete?()
+                return
+            }
+        }
         onSelect?()
     }
 
@@ -398,6 +518,19 @@ private final class CandidatePillView: NSView {
             layer?.backgroundColor = NSColor.clear.cgColor
             badgeLabel.textColor = NSColor.secondaryLabelColor
             textLabel.textColor = NSColor.labelColor
+        }
+
+        if isDeletable {
+            if isDeleteHovered {
+                deleteLabel.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.9).cgColor
+                deleteLabel.textColor = NSColor.white
+            } else if isSelected {
+                deleteLabel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                deleteLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+            } else {
+                deleteLabel.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.15).cgColor
+                deleteLabel.textColor = NSColor.secondaryLabelColor
+            }
         }
     }
 }

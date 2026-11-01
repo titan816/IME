@@ -147,4 +147,41 @@ final class SpatialViterbiTests: XCTestCase {
         let result = engine.decode(syllables: syllables, topK: 3)
         XCTAssertEqual(result.bestText, "國家")
     }
+
+    func testUpdateHistoryFalseDoesNotMutateStabilizedHistory() {
+        let clause0 = Syllable.parseSequence("ㄖㄨˊ ㄏㄜˊ ㄒㄧㄡ ㄓㄥˋ ㄌㄧㄣˊ ㄐㄧㄣˋ ˙ㄉㄜ ㄗˋ ㄕˋ ㄈㄡˋ ㄏㄨㄟˋ")
+        let clause1 = Syllable.parseSequence("ㄐㄧㄣ ㄊㄧㄢ ㄊㄧㄢ ㄑㄧˋ ㄏㄣˇ ㄏㄠˇ ㄗㄠˋ ㄔㄥˊ ㄍㄥˋ ㄉㄨㄛ")
+
+        engine.isSpatialToleranceEnabled = true
+        engine.resetStabilizedHistory()
+
+        let firstRes = engine.decode(syllables: clause0, runId: 0, topK: 1, updateHistory: true)
+        let savedHistory = engine.stabilizedSyllablesHistory[0]
+        XCTAssertNotNil(savedHistory)
+
+        // Decoding another long sequence with updateHistory: false must NOT overwrite runId 0 history
+        _ = engine.decode(syllables: clause1, runId: 0, topK: 1, updateHistory: false)
+        XCTAssertEqual(engine.stabilizedSyllablesHistory[0], savedHistory)
+
+        let secondRes = engine.decode(syllables: clause0, runId: 0, topK: 1, updateHistory: true)
+        XCTAssertEqual(secondRes.bestText, firstRes.bestText)
+    }
+
+    func testShortHistoryRewarmedWhenMergedIntoLongSentence() {
+        let fullZhuyin = "ㄖㄨˊ ㄏㄜˊ ㄒㄧㄡ ㄓㄥˋ ㄌㄧㄣˊ ㄐㄧㄣˋ ˙ㄉㄜ ㄗˋ ㄕˋ ㄈㄡˋ ㄏㄨㄟˋ ㄗㄠˋ ㄔㄥˊ ㄍㄥˋ ㄉㄨㄛ ˙ㄉㄜ ㄘㄨㄛˋ ㄨˋ"
+        let syllables = Syllable.parseSequence(fullZhuyin)
+
+        engine.isSpatialToleranceEnabled = true
+        engine.resetStabilizedHistory()
+
+        // Seed history with only 2 syllables (shorter than horizonCutoff = 18 - 8 = 10)
+        _ = engine.decode(syllables: Array(syllables.prefix(2)), runId: 0, topK: 1, updateHistory: true)
+        XCTAssertEqual(engine.stabilizedSyllablesHistory[0]?.count, 2)
+
+        // First decode after merging into the 18-syllable run must warm up immediately and match subsequent decodes
+        let decode1 = engine.decode(syllables: syllables, runId: 0, topK: 1, updateHistory: true)
+        let decode2 = engine.decode(syllables: syllables, runId: 0, topK: 1, updateHistory: true)
+        XCTAssertEqual(decode1.bestText, "如何修正鄰近的字是否會造成更多的錯誤")
+        XCTAssertEqual(decode1.bestText, decode2.bestText, "Subsequent decodes (e.g. on arrow key movement) must never flip characters")
+    }
 }

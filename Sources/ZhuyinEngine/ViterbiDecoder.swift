@@ -80,13 +80,17 @@ public final class ViterbiDecoder: Sendable {
 
                 // Account for any typo edit-distance penalty attached to node v (e.g. from spatial tolerance)
                 let typoPenalty = max(0.0, v.unigramCost - (lexicon.unigramCosts[v.word] ?? v.unigramCost))
+                let spanLength = v.end - v.start
+                let isExactMatch = (v.end <= n) && (v.syllables == Array(lattice.syllables[v.start..<v.end]))
+                // Prioritize built-in multi-syllable words over stitched single-character combinations
+                let compoundBonus = (spanLength >= 2 && isExactMatch) ? Double(spanLength - 1) * 2.8 : 0.0
 
                 for (u, uIndices) in validIncoming {
                     let transCost = lexicon.transitionCost(from: u.word, to: v.word)
 
                     for hypIdx in uIndices {
                         let prevCost = pool[hypIdx].cost
-                        let newCost = prevCost + transCost + typoPenalty
+                        let newCost = prevCost + transCost + typoPenalty - compoundBonus
                         candidateHyps.append(Hypothesis(cost: newCost, nodeId: v.id, prevIndex: hypIdx))
                     }
                 }

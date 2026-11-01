@@ -46,12 +46,26 @@ public final class Trie: @unchecked Sendable {
 
     /// Updates the unigram cost of a word in the Trie, optionally filtering by specific syllables.
     public func updateWordCost(_ word: String, for syllables: [Syllable]? = nil, newCost: Double) {
+        if let targetSyllables = syllables, !targetSyllables.isEmpty {
+            var current = root
+            for syllable in targetSyllables {
+                guard let next = current.children[syllable] else { return }
+                current = next
+            }
+            for i in 0..<current.entries.count {
+                if current.entries[i].word == word {
+                    let old = current.entries[i]
+                    if newCost < old.unigramCost {
+                        current.entries[i] = WordEntry(word: old.word, syllables: old.syllables, unigramCost: newCost)
+                    }
+                }
+            }
+            return
+        }
+
         func traverse(node: TrieNode) {
             for i in 0..<node.entries.count {
                 if node.entries[i].word == word {
-                    if let targetSyllables = syllables, node.entries[i].syllables != targetSyllables {
-                        continue
-                    }
                     let old = node.entries[i]
                     if newCost < old.unigramCost {
                         node.entries[i] = WordEntry(word: old.word, syllables: old.syllables, unigramCost: newCost)
@@ -63,6 +77,25 @@ public final class Trie: @unchecked Sendable {
             }
         }
         traverse(node: root)
+    }
+
+    /// Removes a word entry at the given syllable path, or restores it to a baseline entry if provided.
+    public func removeOrRestore(word: String, syllables: [Syllable], restoredEntry: WordEntry? = nil) {
+        guard !syllables.isEmpty else { return }
+        var current = root
+        for syllable in syllables {
+            guard let next = current.children[syllable] else { return }
+            current = next
+        }
+        if let restored = restoredEntry {
+            if let idx = current.entries.firstIndex(where: { $0.word == word }) {
+                current.entries[idx] = restored
+            } else {
+                current.entries.append(restored)
+            }
+        } else {
+            current.entries.removeAll { $0.word == word }
+        }
     }
 
     /// Convenience method to bulk insert from a lexicon.

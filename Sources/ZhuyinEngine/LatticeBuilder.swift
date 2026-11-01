@@ -179,7 +179,8 @@ public final class LatticeBuilder: Sendable {
             }
 
             if !bestNodesForWord.isEmpty {
-                for (word, spanInfo) in bestNodesForWord {
+                for word in bestNodesForWord.keys.sorted() {
+                    guard let spanInfo = bestNodesForWord[word] else { continue }
                     let node = LatticeNode(
                         id: nextId,
                         start: i,

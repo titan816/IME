@@ -348,5 +348,56 @@ final class UserLearningTests: XCTestCase {
         XCTAssertEqual(engine.userLexicon.data.bigramCounts["在|任何"], 1, "手動選字處「在|任何」必須被記錄")
         XCTAssertNil(engine.userLexicon.data.bigramCounts["任何|位置"], "未手動選取之詞對「任何|位置」不應被記錄")
     }
+
+    /// 驗證選單中可識別自動學習的詞（`isUserLearned == true`），且刪除該學習詞後會立即從選單消失、清理學習資料庫並自動更正整句解碼。
+    func testRemoveLearnedWordUpdatesCandidatesAndDecoding() {
+        let uLex = UserLexicon(storageURL: tempLexiconURL)
+        let engine = ZhuyinEngine(lexicon: Lexicon(), userLexicon: uLex)
+
+        let s1 = Syllable(parsing: "ㄔㄣˊ")!
+        let s2 = Syllable(parsing: "ㄒㄧㄠˇ")!
+        let s3 = Syllable(parsing: "ㄇㄧㄥˊ")!
+        let syllables = [s1, s2, s3]
+        let items: [CompositionItem] = syllables.map { .syllable($0) }
+        let baselineBest = engine.decode(syllables: syllables, topK: 1).bestText
+        XCTAssertNotEqual(baselineBest, "陳小明")
+
+        // 模擬誤學一個非正確詞「陳小明」（送出 2 次晉升為正式學習詞）
+        let wrongOverrides = [0: "陳", 1: "小", 2: "明"]
+        engine.learnCommittedSentence(items: items, committedText: "陳小明", userOverrides: wrongOverrides)
+        engine.learnCommittedSentence(items: items, committedText: "陳小明", userOverrides: wrongOverrides)
+
+        XCTAssertTrue(uLex.hasLearnedWord("陳小明"))
+        XCTAssertEqual(engine.decode(syllables: syllables, topK: 1).bestText, "陳小明")
+
+        // 1. 檢查向下鍵選單（正向與回溯）皆標記 isUserLearned == true
+        let forwardEntries = engine.candidatesWithSpan(for: syllables, startIndex: 0)
+        let learnedForward = forwardEntries.first { $0.text == "陳小明" }
+        XCTAssertNotNil(learnedForward, "選單應出現學習詞「陳小明」")
+        XCTAssertEqual(learnedForward?.isUserLearned, true, "學習詞「陳小明」必須標記 isUserLearned = true 以顯示側邊刪除鈕")
+
+        let backwardEntries = engine.candidatesWithSpan(
+            for: [s3],
+            startIndex: 0,
+            precedingSyllables: [s1, s2]
+        )
+        let learnedBackward = backwardEntries.first { $0.text == "陳小明" }
+        XCTAssertNotNil(learnedBackward, "句末回溯選單應出現學習詞「陳小明」")
+        XCTAssertEqual(learnedBackward?.isUserLearned, true, "句末回溯學習詞亦必須標記 isUserLearned = true")
+
+        // 2. 執行選單側邊刪除，驗證資料庫清理與自動更正
+        let removed = engine.removeLearnedWord("陳小明")
+        XCTAssertTrue(removed, "removeLearnedWord 應成功移除學習詞")
+        XCTAssertFalse(uLex.hasLearnedWord("陳小明"), "刪除後資料庫不應再保留該學習詞")
+        XCTAssertNil(uLex.data.userWords["陳小明"])
+        XCTAssertNil(uLex.data.bigramCounts["陳|小"], "構成該錯詞之內部二元轉移應一併清理")
+        XCTAssertNil(uLex.data.bigramCounts["小|明"], "構成該錯詞之內部二元轉移應一併清理")
+
+        let updatedEntries = engine.candidatesWithSpan(for: syllables, startIndex: 0)
+        XCTAssertNil(updatedEntries.first { $0.text == "陳小明" }, "刪除後向下鍵選單應立即移除該詞")
+
+        let correctedDecode = engine.decode(syllables: syllables, topK: 1).bestText
+        XCTAssertEqual(correctedDecode, baselineBest, "刪除錯詞後，整句解碼應自動恢復為原本正確結果")
+    }
 }
 

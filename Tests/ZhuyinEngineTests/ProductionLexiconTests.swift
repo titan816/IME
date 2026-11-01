@@ -218,4 +218,34 @@ final class ProductionLexiconTests: XCTestCase {
         XCTAssertEqual(candidates.first, "問", "Candidate #1 for ㄨㄣˋ must be '問'")
         XCTAssertFalse(candidates.contains("文"), "Candidate list for ㄨㄣˋ must not contain '文'")
     }
+
+    /// Verifies that built-in multi-character phrases in lexicon.bin are automatically prioritized
+    /// over stitched high-frequency single characters during normal Viterbi decoding.
+    func testBuiltInPhrasesPrioritizedOverSingleCharacters() throws {
+        guard let url = BinaryLexiconReader.findDefaultBinaryURL() else {
+            XCTFail("lexicon.bin not found")
+            return
+        }
+
+        let lexicon = try Lexicon.loadProduction(from: url)
+        let engine = ZhuyinEngine(lexicon: lexicon)
+
+        let expectedPhrases: [(zhuyin: String, expected: String)] = [
+            ("ㄓㄨㄥ ㄅㄨˋ", "中部"),
+            ("ㄧ ㄐㄧㄡˋ", "依舊"),
+            ("ㄓㄨㄥ ㄧ", "中醫"),
+            ("ㄧ ㄧㄠˋ", "醫藥"),
+            ("ㄉㄧˋ ㄅㄨˋ", "地步"),
+            ("ㄅㄨˋ ㄨㄟˋ", "部位"),
+            ("ㄐㄧㄡˋ ㄧ", "就醫"),
+            ("ㄉㄚˋ ㄕˋ", "大事"),
+            ("ㄅㄨˋ ㄧˊ", "不宜"),
+            ("ㄕˋ ㄧˊ", "事宜")
+        ]
+
+        for item in expectedPhrases {
+            let res = engine.decode(zhuyin: item.zhuyin, topK: 1)
+            XCTAssertEqual(res.bestText, item.expected, "Built-in phrase '\(item.expected)' (\(item.zhuyin)) must be prioritized over single-character combinations")
+        }
+    }
 }

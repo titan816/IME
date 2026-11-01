@@ -364,6 +364,136 @@ public final class UserLexicon: @unchecked Sendable {
         data.lastModified = Date()
     }
 
+    /// Returns true if the given word is present in user-learned words or pending words.
+    public func hasLearnedWord(_ word: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return data.userWords[word] != nil || data.pendingWords[word] != nil
+    }
+
+    /// Removes a learned word and cleans up its associated bigrams and homophone boosts from the user lexicon.
+    /// Returns true if any learned record was found and removed.
+    @discardableResult
+    public func removeLearnedWord(_ word: String) -> Bool {
+        guard !word.isEmpty else { return false }
+
+        lock.lock()
+        let removedUserEntry = data.userWords.removeValue(forKey: word)
+        let removedPendingEntry = data.pendingWords.removeValue(forKey: word)
+        var modified = (removedUserEntry != nil) || (removedPendingEntry != nil)
+
+        let syllablesRaw = removedUserEntry?.syllablesRaw ?? removedPendingEntry?.syllablesRaw
+
+        // 1. Remove bigram transitions involving `word` directly
+        let bigramKeysToRemove = data.bigramCounts.keys.filter { key in
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            return parts.count == 2 && (parts[0] == word || parts[1] == word)
+        }
+        for key in bigramKeysToRemove {
+            data.bigramCounts.removeValue(forKey: key)
+            modified = true
+        }
+
+        // 2. Remove contextual homophones involving `word`
+        for (ctxKey, var wordMap) in data.contextualHomophones {
+            if ctxKey.hasPrefix("\(word)#") {
+                data.contextualHomophones.removeValue(forKey: ctxKey)
+                modified = true
+            } else if wordMap.removeValue(forKey: word) != nil {
+                if wordMap.isEmpty {
+                    data.contextualHomophones.removeValue(forKey: ctxKey)
+                } else {
+                    data.contextualHomophones[ctxKey] = wordMap
+                }
+                modified = true
+            }
+        }
+
+        // 3. Remove `word` from globalHomophones and recentHomophones
+        for (sylRaw, var wordMap) in data.globalHomophones {
+            if wordMap.removeValue(forKey: word) != nil {
+                if wordMap.isEmpty {
+                    data.globalHomophones.removeValue(forKey: sylRaw)
+                } else {
+                    data.globalHomophones[sylRaw] = wordMap
+                }
+                modified = true
+            }
+        }
+        for (sylRaw, var recentList) in data.recentHomophones {
+            let beforeCount = recentList.count
+            recentList.removeAll { $0 == word }
+            if recentList.count != beforeCount {
+                if recentList.isEmpty {
+                    data.recentHomophones.removeValue(forKey: sylRaw)
+                } else {
+                    data.recentHomophones[sylRaw] = recentList
+                }
+                modified = true
+            }
+        }
+
+        // 4. For multi-character learned words, also clean up constituent character bigrams and homophone boosts
+        let chars = Array(word).map(String.init)
+        if chars.count >= 2 {
+            for i in 0..<(chars.count - 1) {
+                let c1 = chars[i]
+                let c2 = chars[i + 1]
+                let pairKey = "\(c1)|\(c2)"
+                if data.bigramCounts.removeValue(forKey: pairKey) != nil {
+                    modified = true
+                }
+                let prefix = "\(c1)#"
+                for (ctxKey, var wordMap) in data.contextualHomophones where ctxKey.hasPrefix(prefix) {
+                    if wordMap.removeValue(forKey: c2) != nil {
+                        if wordMap.isEmpty {
+                            data.contextualHomophones.removeValue(forKey: ctxKey)
+                        } else {
+                            data.contextualHomophones[ctxKey] = wordMap
+                        }
+                        modified = true
+                    }
+                }
+            }
+
+            if let syls = syllablesRaw, syls.count == chars.count {
+                for (idx, charStr) in chars.enumerated() {
+                    let sylRaw = syls[idx]
+                    if var wordMap = data.globalHomophones[sylRaw], wordMap.removeValue(forKey: charStr) != nil {
+                        if wordMap.isEmpty {
+                            data.globalHomophones.removeValue(forKey: sylRaw)
+                        } else {
+                            data.globalHomophones[sylRaw] = wordMap
+                        }
+                        modified = true
+                    }
+                    if var recentList = data.recentHomophones[sylRaw] {
+                        let beforeCount = recentList.count
+                        recentList.removeAll { $0 == charStr }
+                        if recentList.count != beforeCount {
+                            if recentList.isEmpty {
+                                data.recentHomophones.removeValue(forKey: sylRaw)
+                            } else {
+                                data.recentHomophones[sylRaw] = recentList
+                            }
+                            modified = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if modified {
+            data.lastModified = Date()
+        }
+        lock.unlock()
+
+        if modified {
+            scheduleSave()
+        }
+        return modified
+    }
+
     /// Clears all learned data.
     public func clearAllLearnedData() {
         lock.lock()

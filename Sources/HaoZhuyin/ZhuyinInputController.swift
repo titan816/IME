@@ -13,6 +13,7 @@ public final class ZhuyinInputController: IMKInputController {
     private let candidateWindow = CandidateWindow()
     private var isSelectingCandidate = false
     private var currentCandidates: [String] = []
+    private var deletableCandidateSet: Set<String> = []
     private struct CandidateSpanInfo {
         let spanLength: Int
         let startOffset: Int
@@ -27,6 +28,16 @@ public final class ZhuyinInputController: IMKInputController {
 
     /// The target item index currently being modified by the candidate window.
     private var targetOverrideIndex: Int? = nil
+
+    /// Cached composition items from the last display string decode, preventing redundant Viterbi decoding
+    /// and guaranteeing character stability during pure cursor navigation.
+    private var cachedDecodedItems: [CompositionItem] = []
+
+    /// Cached user overrides from the last display string decode.
+    private var cachedDecodedOverrides: [Int: String] = [:]
+
+    /// Cached decoded characters (1-to-1 with `cachedDecodedItems`).
+    private var cachedDecodedChars: [String] = []
 
     /// Reference to the active text input client for mouse/async candidate selection.
     private var currentClient: Any? = nil
@@ -52,6 +63,11 @@ public final class ZhuyinInputController: IMKInputController {
             guard let self = self else { return }
             self.applyCandidateSelection(candidate, client: self.currentClient)
         }
+
+        candidateWindow.onCandidateDeleted = { [weak self] candidate in
+            guard let self = self else { return }
+            self.deleteLearnedCandidate(candidate, client: self.currentClient)
+        }
     }
 
     deinit {
@@ -63,6 +79,7 @@ public final class ZhuyinInputController: IMKInputController {
         candidateWindow.orientation = prefs.candidateOrientation
         composer.isSpatialModelEnabled = prefs.isSpatialToleranceEnabled
         engine.isSpatialToleranceEnabled = prefs.isSpatialToleranceEnabled
+        invalidateDecodedCache()
     }
 
     public override func recognizedEvents(_ sender: Any!) -> Int {
@@ -82,13 +99,21 @@ public final class ZhuyinInputController: IMKInputController {
         super.deactivateServer(sender)
     }
 
+    private func invalidateDecodedCache() {
+        cachedDecodedItems.removeAll()
+        cachedDecodedOverrides.removeAll()
+        cachedDecodedChars.removeAll()
+    }
+
     private func resetState() {
         candidateWindow.hide()
         isSelectingCandidate = false
         currentCandidates.removeAll()
+        deletableCandidateSet.removeAll()
         candidateSpanMap.removeAll()
         userOverrides.removeAll()
         targetOverrideIndex = nil
+        invalidateDecodedCache()
         currentClient = nil
         cursorIndex = 0
         composer.clear()
@@ -336,6 +361,15 @@ public final class ZhuyinInputController: IMKInputController {
                 return true
             }
 
+            // 12. Forward Delete (0x75, Fn+Delete): Delete highlighted user-learned candidate
+            if effectiveKeyCode == 0x75 {
+                if let selected = candidateWindow.currentCandidate(),
+                   deletableCandidateSet.contains(selected) {
+                    deleteLearnedCandidate(selected, client: sender)
+                }
+                return true
+            }
+
             return true
         }
 
@@ -344,15 +378,7 @@ public final class ZhuyinInputController: IMKInputController {
         // Check for macOS Punctuation Shortcuts
         if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption) {
             // If in-flight Zhuyin components exist, finalize them (first tone)
-            if composer.hasComposingComponents {
-                let prevCount = composer.items.count
-                _ = composer.handleKey(character: " ")
-                if composer.items.count > prevCount {
-                    onSyllableCompletedAtCursor()
-                } else {
-                    composer.clearInFlight()
-                }
-            }
+            finalizeInFlightSyllableAtCursor()
 
             let isSymbolPalette = (effectiveKeyCode == 0x0B || char == "B" || char == "b") && isShift && isOption
             insertPunctuationAtCursor(punctDef.primary)
@@ -369,9 +395,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 1. Left Arrow (0x7B): Move caret / highlight left within composing text
         if effectiveKeyCode == 0x7B {
             if !composer.isEmpty {
-                if composer.hasComposingComponents {
-                    composer.clearInFlight()
-                }
+                finalizeInFlightSyllableAtCursor()
                 cursorIndex = max(0, cursorIndex - 1)
                 updateMarkedText(client: sender)
                 return true
@@ -382,9 +406,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 2. Right Arrow (0x7C): Move caret / highlight right within composing text
         if effectiveKeyCode == 0x7C {
             if !composer.isEmpty {
-                if composer.hasComposingComponents {
-                    composer.clearInFlight()
-                }
+                finalizeInFlightSyllableAtCursor()
                 cursorIndex = min(composer.items.count, cursorIndex + 1)
                 updateMarkedText(client: sender)
                 return true
@@ -395,9 +417,7 @@ public final class ZhuyinInputController: IMKInputController {
         // 3. Down Arrow (0x7D): Open candidate window for the focused character or punctuation
         if effectiveKeyCode == 0x7D {
             if !composer.isEmpty {
-                if composer.hasComposingComponents {
-                    composer.clearInFlight()
-                }
+                finalizeInFlightSyllableAtCursor()
                 showCandidateWindowForCursor(client: sender)
                 return true
             }
@@ -505,6 +525,18 @@ public final class ZhuyinInputController: IMKInputController {
 
     // MARK: - Internal Item Insertion & Editing Operations
 
+    /// Finalizes any in-flight Zhuyin components as a first-tone syllable at the current cursor position.
+    private func finalizeInFlightSyllableAtCursor() {
+        guard composer.hasComposingComponents else { return }
+        let prevCount = composer.items.count
+        _ = composer.handleKey(character: " ")
+        if composer.items.count > prevCount {
+            onSyllableCompletedAtCursor()
+        } else {
+            composer.clearInFlight()
+        }
+    }
+
     /// Called whenever a new syllable is completed (via tone key or space).
     private func onSyllableCompletedAtCursor() {
         let total = composer.items.count
@@ -557,12 +589,15 @@ public final class ZhuyinInputController: IMKInputController {
             return ov
         }
         let items = composer.items
+        if cachedDecodedItems == items && prevIdx < cachedDecodedChars.count {
+            return cachedDecodedChars[prevIdx]
+        }
         switch items[prevIdx] {
         case .punctuation(let p):
             return p
         case .syllable:
             var runStart = prevIdx
-            while runStart > 0, case .syllable = items[runStart - 1] {
+            while runStart > 0, case .syllable = items[runStart - 1], userOverrides[runStart - 1] == nil {
                 runStart -= 1
             }
             var runSyls: [Syllable] = []
@@ -571,7 +606,7 @@ public final class ZhuyinInputController: IMKInputController {
                     runSyls.append(s)
                 }
             }
-            let decoded = engine.decode(syllables: runSyls, topK: 1, updateHistory: false)
+            let decoded = engine.decode(syllables: runSyls, runId: runStart, topK: 1, updateHistory: false)
             let chars = Array(decoded.bestText)
             let offset = prevIdx - runStart
             if offset < chars.count {
@@ -597,6 +632,8 @@ public final class ZhuyinInputController: IMKInputController {
         } else {
             targetIdx = 0
         }
+
+        deletableCandidateSet.removeAll()
 
         if let custom = customCandidates {
             currentCandidates = custom
@@ -638,6 +675,9 @@ public final class ZhuyinInputController: IMKInputController {
                 candidateSpanMap.removeAll()
                 for entry in entries {
                     candidateSpanMap[entry.text] = CandidateSpanInfo(spanLength: entry.spanLength, startOffset: entry.startOffset)
+                    if entry.isUserLearned {
+                        deletableCandidateSet.insert(entry.text)
+                    }
                 }
 
             case .punctuation(let punct):
@@ -650,7 +690,13 @@ public final class ZhuyinInputController: IMKInputController {
             }
         }
 
-        guard !currentCandidates.isEmpty else { return }
+        guard !currentCandidates.isEmpty else {
+            candidateWindow.hide()
+            isSelectingCandidate = false
+            targetOverrideIndex = nil
+            updateMarkedText(client: sender)
+            return
+        }
 
         self.currentClient = sender
         targetOverrideIndex = targetIdx
@@ -680,10 +726,55 @@ public final class ZhuyinInputController: IMKInputController {
             initialIndex = idx
         }
 
-        candidateWindow.show(candidates: currentCandidates, selectedIndex: initialIndex, at: caretRect)
+        candidateWindow.show(
+            candidates: currentCandidates,
+            deletableCandidates: deletableCandidateSet,
+            selectedIndex: initialIndex,
+            at: caretRect
+        )
+    }
+
+    /// Deletes a user-learned word directly from the candidate menu, removes it from the learned database,
+    /// immediately re-decodes the composing text to auto-correct, and refreshes the candidate menu.
+    private func deleteLearnedCandidate(_ candidate: String, client sender: Any!) {
+        guard !candidate.isEmpty else { return }
+
+        if let targetIdx = targetOverrideIndex {
+            if let spanInfo = candidateSpanMap[candidate], spanInfo.spanLength > 1 {
+                let effectiveStartIdx = max(0, targetIdx + spanInfo.startOffset)
+                let chars = Array(candidate).map(String.init)
+                var allMatched = true
+                for i in 0..<min(chars.count, spanInfo.spanLength) {
+                    if userOverrides[effectiveStartIdx + i] != chars[i] {
+                        allMatched = false
+                        break
+                    }
+                }
+                if allMatched {
+                    for i in 0..<min(chars.count, spanInfo.spanLength) {
+                        userOverrides.removeValue(forKey: effectiveStartIdx + i)
+                    }
+                }
+            } else if userOverrides[targetIdx] == candidate {
+                userOverrides.removeValue(forKey: targetIdx)
+            }
+        }
+
+        _ = engine.removeLearnedWord(candidate)
+        invalidateDecodedCache()
+
+        if !composer.items.isEmpty {
+            showCandidateWindowForCursor(client: sender)
+        } else {
+            candidateWindow.hide()
+            isSelectingCandidate = false
+            targetOverrideIndex = nil
+            updateMarkedText(client: sender)
+        }
     }
 
     /// Applies the selected candidate to the target character/punctuation index.
+    /// Adaptive learning is deferred until `commitComposedText` so live lexicon costs are not mutated mid-composition.
     private func applyCandidateSelection(_ candidate: String, client sender: Any!) {
         guard let targetIdx = targetOverrideIndex else { return }
         let spanInfo = candidateSpanMap[candidate] ?? CandidateSpanInfo(spanLength: 1, startOffset: 0)
@@ -698,19 +789,11 @@ public final class ZhuyinInputController: IMKInputController {
             for i in 0..<min(chars.count, spanLength) {
                 userOverrides[effectiveStartIdx + i] = String(chars[i])
             }
-            let prevWord = precedingCharacterText(before: effectiveStartIdx)
-            if let prev = prevWord {
-                engine.learnBigram(prev: prev, next: candidate)
-            }
             // Advance caret to the end of the selected phrase
             cursorIndex = min(items.count, effectiveStartIdx + spanLength)
         } else {
             // Single character or punctuation
             userOverrides[targetIdx] = candidate
-            let prevWord = precedingCharacterText(before: targetIdx)
-            if targetIdx < items.count, case .syllable(let syl) = items[targetIdx] {
-                engine.learnHomophoneSelection(syllable: syl, word: candidate, prevWord: prevWord)
-            }
             // Advance caret past the selected character
             cursorIndex = min(items.count, targetIdx + 1)
         }
@@ -786,41 +869,62 @@ public final class ZhuyinInputController: IMKInputController {
         let inFlight = composer.currentComposingZhuyin
 
         if items.isEmpty {
+            invalidateDecodedCache()
             return (inFlight, NSRange(location: inFlight.utf16.count, length: 0))
         }
 
-        // 1. Decode segments (grouping consecutive syllables for Viterbi sentence decoding)
-        var chars = [String]()
-        var idx = 0
-        while idx < items.count {
-            switch items[idx] {
-            case .punctuation(let punct):
-                chars.append(punct)
-                idx += 1
-            case .syllable:
-                let runStart = idx
-                var runSyllables = [Syllable]()
-                while idx < items.count, case .syllable(let s) = items[idx] {
-                    runSyllables.append(s)
-                    idx += 1
-                }
-                let decoded = engine.decode(syllables: runSyllables, runId: runStart, topK: 1)
-                var runChars = Array(decoded.bestText).map(String.init)
-                if runChars.count != runSyllables.count {
-                    runChars = runSyllables.map {
-                        let text = engine.decode(syllables: [$0], topK: 1, updateHistory: false).bestText
-                        return text.isEmpty ? $0.raw : text
+        var chars: [String]
+
+        if cachedDecodedItems == items && cachedDecodedChars.count == items.count {
+            // Fast & stable path: items have not changed (e.g. Left/Right arrow navigation or candidate selection).
+            // Never re-run Viterbi over already-decoded items so other characters cannot flip.
+            chars = cachedDecodedChars
+            if cachedDecodedOverrides != userOverrides {
+                for (overrideIdx, overrideText) in userOverrides {
+                    if overrideIdx >= 0 && overrideIdx < chars.count {
+                        chars[overrideIdx] = overrideText
                     }
                 }
-                chars.append(contentsOf: runChars)
+                cachedDecodedOverrides = userOverrides
+                cachedDecodedChars = chars
             }
-        }
-
-        // 2. Apply user-overridden characters/punctuations
-        for (overrideIdx, overrideText) in userOverrides {
-            if overrideIdx >= 0 && overrideIdx < chars.count {
-                chars[overrideIdx] = overrideText
+        } else {
+            // Items changed (new syllable completed or item deleted):
+            // Decode contiguous runs of non-overridden syllables while locking userOverrides as fixed boundaries.
+            chars = [String]()
+            chars.reserveCapacity(items.count)
+            var idx = 0
+            while idx < items.count {
+                if let overrideText = userOverrides[idx] {
+                    chars.append(overrideText)
+                    idx += 1
+                    continue
+                }
+                switch items[idx] {
+                case .punctuation(let punct):
+                    chars.append(punct)
+                    idx += 1
+                case .syllable:
+                    let runStart = idx
+                    var runSyllables = [Syllable]()
+                    while idx < items.count, userOverrides[idx] == nil, case .syllable(let s) = items[idx] {
+                        runSyllables.append(s)
+                        idx += 1
+                    }
+                    let decoded = engine.decode(syllables: runSyllables, runId: runStart, topK: 1)
+                    var runChars = Array(decoded.bestText).map(String.init)
+                    if runChars.count != runSyllables.count {
+                        runChars = runSyllables.map {
+                            let text = engine.decode(syllables: [$0], topK: 1, updateHistory: false).bestText
+                            return text.isEmpty ? $0.raw : text
+                        }
+                    }
+                    chars.append(contentsOf: runChars)
+                }
             }
+            cachedDecodedItems = items
+            cachedDecodedOverrides = userOverrides
+            cachedDecodedChars = chars
         }
 
         // Safe insertion position
@@ -906,8 +1010,8 @@ public final class ZhuyinInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu()
 
-        // 1. Version title (simplified to "好注音 V1.0.0")
-        let titleItem = NSMenuItem(title: "好注音 V1.0.0", action: nil, keyEquivalent: "")
+        // 1. Version title (simplified to "好注音 V1.0.1")
+        let titleItem = NSMenuItem(title: "好注音 V1.0.1", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
@@ -1041,6 +1145,7 @@ public final class ZhuyinInputController: IMKInputController {
         if response == .alertFirstButtonReturn {
             engine.userLexicon.clearAllLearnedData()
             engine.reloadUserLexicon()
+            invalidateDecodedCache()
             NSLog("[HaoZhuyin] User confirmed and cleared all learned data.")
         } else {
             NSLog("[HaoZhuyin] User cancelled clearing learned data.")
@@ -1104,6 +1209,7 @@ public final class ZhuyinInputController: IMKInputController {
             do {
                 try engine.userLexicon.importData(from: sourceURL, merge: shouldMerge)
                 engine.reloadUserLexicon()
+                invalidateDecodedCache()
                 let modeString = shouldMerge ? "合併" : "覆蓋"
                 let successAlert = NSAlert()
                 successAlert.messageText = "匯入成功"

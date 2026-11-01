@@ -22,11 +22,14 @@ public struct CandidateEntry: Sendable, Hashable {
     public let spanLength: Int
     /// Starting offset relative to the target index (0 for forward phrases/homophones, negative for backward phrases/idioms).
     public let startOffset: Int
+    /// Whether this candidate phrase comes from user dynamic learning and can be deleted by the user.
+    public let isUserLearned: Bool
 
-    public init(text: String, spanLength: Int, startOffset: Int = 0) {
+    public init(text: String, spanLength: Int, startOffset: Int = 0, isUserLearned: Bool = false) {
         self.text = text
         self.spanLength = spanLength
         self.startOffset = startOffset
+        self.isUserLearned = isUserLearned
     }
 }
 
@@ -172,12 +175,12 @@ public final class ZhuyinEngine: @unchecked Sendable {
     /// Records homophone selection by the user, with optional previous word context.
     public func learnHomophoneSelection(syllable: Syllable, word: String, prevWord: String? = nil) {
         userLexicon.recordHomophoneSelection(syllableRaw: syllable.raw, word: word, prevWord: prevWord)
-        lexicon.boostWordCost(word: word, discount: 3.0, floor: 0.5)
+        lexicon.boostWordCost(word: word, discount: 3.0, floor: 2.2)
         if let newCost = lexicon.unigramCosts[word] {
             trie.updateWordCost(word, for: [syllable], newCost: newCost)
         }
         if let prev = prevWord, !prev.isEmpty, prev != Lexicon.sentenceStart {
-            lexicon.boostBigram(prev: prev, next: word, discount: 2.0, floor: 0.5)
+            lexicon.boostBigram(prev: prev, next: word, discount: 2.0, floor: 0.8)
             userLexicon.recordBigram(prev: prev, next: word)
         }
     }
@@ -216,6 +219,16 @@ public final class ZhuyinEngine: @unchecked Sendable {
         lexicon.boostBigram(prev: prev, next: next, discount: 1.5, floor: 0.8)
     }
 
+    /// Removes a user-learned word from `UserLexicon` and immediately reloads the in-memory Lexicon and Trie.
+    @discardableResult
+    public func removeLearnedWord(_ word: String) -> Bool {
+        let removed = userLexicon.removeLearnedWord(word)
+        if removed {
+            reloadUserLexicon()
+        }
+        return removed
+    }
+
     /// Analyzes a committed composed sentence, registering pending/active user phrases, homophone picks, and bigram transitions.
     public func learnCommittedSentence(
         items: [CompositionItem],
@@ -226,7 +239,8 @@ public final class ZhuyinEngine: @unchecked Sendable {
         guard !userLexicon.data.isLearningPaused else { return }
 
         // 1. Learn individual homophone overrides with preceding context
-        for (overrideIdx, overrideWord) in userOverrides {
+        for overrideIdx in userOverrides.keys.sorted() {
+            guard let overrideWord = userOverrides[overrideIdx] else { continue }
             if overrideIdx < items.count, case .syllable(let syl) = items[overrideIdx] {
                 var prevText: String? = nil
                 if overrideIdx > 0 {
@@ -243,7 +257,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
                                 runSyls.append(s)
                             }
                         }
-                        let decoded = decode(syllables: runSyls, topK: 1, updateHistory: false)
+                        let decoded = decode(syllables: runSyls, runId: runStart, topK: 1, updateHistory: false)
                         let chars = Array(decoded.bestText)
                         let offset = (overrideIdx - 1) - runStart
                         if offset < chars.count {
@@ -281,7 +295,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
                 let runLen = runSyllables.count
 
                 // 2a. Decode continuous syllable run with full Viterbi optimal path
-                let runDecoded = decode(syllables: runSyllables, topK: 1, updateHistory: false)
+                let runDecoded = decode(syllables: runSyllables, runId: startIdx, topK: 1, updateHistory: false)
                 var runChars = Array(runDecoded.bestText).map(String.init)
                 if runChars.count != runLen {
                     runChars = runSyllables.map { s in
@@ -372,7 +386,8 @@ public final class ZhuyinEngine: @unchecked Sendable {
     private func generateStabilizedCandidateSlots(
         for syllables: [Syllable],
         runId: Int = 0,
-        activeTailCount: Int = 8
+        activeTailCount: Int = 8,
+        updateHistory: Bool = true
     ) -> (effectiveSyllables: [Syllable], slots: [[SpatialSyllableCandidate]]) {
         let n = syllables.count
         guard activeTailCount > 0, n > activeTailCount else {
@@ -380,11 +395,19 @@ public final class ZhuyinEngine: @unchecked Sendable {
             return (syllables, slots)
         }
 
-        // Check if we need a forward progressive warmup pass (e.g. batch one-shot decode of a long sentence)
-        if let history = stabilizedSyllablesHistory[runId], isCompatible(history: history, with: syllables) {
+        let horizonCutoff = n - activeTailCount
+        let effectiveHistory: [Syllable]
+
+        // Check if we need a forward progressive warmup pass (e.g. batch one-shot decode of a long sentence,
+        // or when history is shorter than horizonCutoff after merging runs)
+        if let history = stabilizedSyllablesHistory[runId],
+           history.count >= horizonCutoff,
+           isCompatible(history: history, with: syllables) {
             // Incremental typing history available and valid
+            effectiveHistory = history
         } else {
-            // History missing or reset: run quick forward stabilization pass to establish sticky history
+            // History missing, shorter than horizonCutoff, or incompatible:
+            // run quick forward stabilization pass to establish sticky history
             var currentStabilized = Array(syllables.prefix(min(n, activeTailCount)))
             let startK = activeTailCount
             for k in startK...n {
@@ -407,18 +430,19 @@ public final class ZhuyinEngine: @unchecked Sendable {
                     currentStabilized = best.syllables
                 }
             }
-            stabilizedSyllablesHistory[runId] = currentStabilized
+            if updateHistory {
+                stabilizedSyllablesHistory[runId] = currentStabilized
+            }
+            effectiveHistory = currentStabilized
         }
 
-        let history = stabilizedSyllablesHistory[runId] ?? []
-        let horizonCutoff = n - activeTailCount
         var effectiveSyllables = syllables
         var slots = [[SpatialSyllableCandidate]]()
         slots.reserveCapacity(n)
 
         for i in 0..<n {
             if i < horizonCutoff {
-                let stabilized = (i < history.count) ? history[i] : syllables[i]
+                let stabilized = (i < effectiveHistory.count) ? effectiveHistory[i] : syllables[i]
                 effectiveSyllables[i] = stabilized
                 slots.append([SpatialSyllableCandidate(syllable: stabilized, penalty: 0.0)])
             } else {
@@ -450,7 +474,12 @@ public final class ZhuyinEngine: @unchecked Sendable {
         if let explicitSlots = candidateSlots {
             slots = explicitSlots
         } else if isSpatialToleranceEnabled {
-            let (compSyllables, compSlots) = generateStabilizedCandidateSlots(for: syllables, runId: runId, activeTailCount: 8)
+            let (compSyllables, compSlots) = generateStabilizedCandidateSlots(
+                for: syllables,
+                runId: runId,
+                activeTailCount: 8,
+                updateHistory: updateHistory
+            )
             effectiveSyllables = compSyllables
             slots = compSlots
         } else {
@@ -519,9 +548,17 @@ public final class ZhuyinEngine: @unchecked Sendable {
             }
 
             for match in sortedPhrases {
-                if !seenTexts.contains(match.entry.word) {
-                    seenTexts.insert(match.entry.word)
-                    entries.append(CandidateEntry(text: match.entry.word, spanLength: match.length, startOffset: 0))
+                let word = match.entry.word
+                if !seenTexts.contains(word) {
+                    seenTexts.insert(word)
+                    entries.append(
+                        CandidateEntry(
+                            text: word,
+                            spanLength: match.length,
+                            startOffset: 0,
+                            isUserLearned: userLexicon.hasLearnedWord(word)
+                        )
+                    )
                     if entries.count >= maxCount { return entries }
                 }
             }
@@ -562,7 +599,14 @@ public final class ZhuyinEngine: @unchecked Sendable {
                 for match in sortedBackward {
                     if !seenTexts.contains(match.word) {
                         seenTexts.insert(match.word)
-                        entries.append(CandidateEntry(text: match.word, spanLength: match.length, startOffset: match.startOffset))
+                        entries.append(
+                            CandidateEntry(
+                                text: match.word,
+                                spanLength: match.length,
+                                startOffset: match.startOffset,
+                                isUserLearned: userLexicon.hasLearnedWord(match.word)
+                            )
+                        )
                         if entries.count >= maxCount { return entries }
                     }
                 }
