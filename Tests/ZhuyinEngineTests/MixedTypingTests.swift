@@ -180,6 +180,31 @@ final class MixedTypingTests: XCTestCase {
         XCTAssertEqual(decodeItems(composer.items), "我是一位學生")
     }
 
+    func testLongUnrecognizedEnglishWordAutoCommitsAsEnglish() {
+        let composer = BopomofoComposer()
+        composer.isMixedModeEnabled = true
+        let engine = ZhuyinEngine.production()
+        engine.isMixedModeEnabled = true
+
+        // "cloudclare" is not in the dictionary, but a 10-letter ASCII sequence
+        // with slot overwrites is almost certainly an English word (a clean
+        // Zhuyin syllable uses at most 3 letter keys), not a single syllable.
+        // It must decode as English, not Chinese (previously became ㄍㄧㄠ).
+        composer.handleKeys("cloudclare ")
+        let decoded1 = engine.decode(syllables: composer.completedSyllables, topK: 1)
+        XCTAssertEqual(decoded1.bestText, "cloudclare")
+
+        // Same for the correctly-spelled brand name "cloudflare".
+        composer.clear()
+        composer.handleKeys("cloudflare ")
+        let decoded2 = engine.decode(syllables: composer.completedSyllables, topK: 1)
+        XCTAssertEqual(decoded2.bestText, "cloudflare")
+
+        // And the English text must be reachable from the Down-Arrow candidate window.
+        let candidates = EnglishWordRecognizer.shared.englishCandidates(for: "cloudflare")
+        XCTAssertTrue(candidates.contains("cloudflare"))
+    }
+
     func testSingleLetterArticleAAndStudentTypingFeel() {
         let composer = BopomofoComposer()
         composer.isMixedModeEnabled = true

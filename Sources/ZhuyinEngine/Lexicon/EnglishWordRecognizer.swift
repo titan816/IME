@@ -243,6 +243,17 @@ public final class EnglishWordRecognizer: @unchecked Sendable {
             if lower.count >= 4 && isRecognizedEnglishWord(lower) {
                 return preferredDefaultForm(for: lower, original: rawKeys)
             }
+            // 3b. Long ASCII sequences (5+ letters) with slot overwrites are almost
+            // certainly English words, not a single Zhuyin syllable: a clean Zhuyin
+            // syllable uses at most 3 letter keys (initial + medial + rhyme), so
+            // 5+ letters means at least 2 overwrites. Brand names and technical
+            // terms (e.g. "cloudflare", "cloudclare") are not in the dictionary,
+            // so without this rule they would decode into Chinese. Return the raw
+            // keys as English. Short sequences stay conservative so that typos
+            // like "fru" (for 手機) still decode as Chinese.
+            if lower.count >= 5 {
+                return rawKeys
+            }
             if lower.count == 3 && Self.curatedShortWords.contains(lower) {
                 if syllable.overwriteCount >= 2 || !hasExactChineseMatch || Self.canonicalCaseMap[lower] != nil || precededByEnglish {
                     return preferredDefaultForm(for: lower, original: rawKeys)
@@ -279,7 +290,11 @@ public final class EnglishWordRecognizer: @unchecked Sendable {
         let lower = rawKeys.lowercased()
         let hasUpper = containsUppercaseLetter(rawKeys)
 
-        guard hasUpper || isRecognizedEnglishWord(lower) else { return [] }
+        // Always offer the raw keys as an English candidate, even for words
+        // not in the dictionary (e.g. brand names like "cloudflare"). This
+        // makes the English text reachable from the Down-Arrow candidate
+        // window instead of forcing the user to switch input methods.
+        // Recognized words additionally get their canonical case variants.
 
         var results = [String]()
         func appendUnique(_ str: String) {
