@@ -411,12 +411,16 @@ public final class ZhuyinInputController: IMKInputController {
                 return true
             }
 
-            // 9. Return / Enter (0x24): Commit highlighted candidate and commit composed text
+            // 9. Return / Enter (0x24): Confirm highlighted candidate, stay in composing state.
+            // Do NOT commit here: the user often wants to pick another character next.
+            // A second Enter (with the candidate window closed) commits the whole sentence.
             if effectiveKeyCode == 0x24 {
                 if let selected = candidateWindow.currentCandidate() {
                     applyCandidateSelection(selected, client: sender)
+                } else {
+                    // No highlighted candidate (should not normally happen): fall back to commit.
+                    commitComposedText(client: sender)
                 }
-                commitComposedText(client: sender)
                 return true
             }
 
